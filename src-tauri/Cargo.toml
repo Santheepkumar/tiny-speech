@@ -1,0 +1,36 @@
+[package]
+name = "tinyspeech"
+version = "0.1.0"
+description = "Lightweight offline speech-to-text desktop app powered by Telegram TinyASR"
+authors = ["TinySpeech"]
+edition = "2021"
+
+[lib]
+name = "tinyspeech_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon", "macos-private-api", "image-png"] }
+tinyasr = { git = "https://github.com/dkaraush/tinyasr" }
+cpal = "0.15"
+ringbuf = "0.4"
+rdev = "0.5"
+arboard = "3.4"
+enigo = "0.2"
+flate2 = "1.0"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
+
+[dev-dependencies]
+hound = "3.5"
+tempfile = "3.14"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
