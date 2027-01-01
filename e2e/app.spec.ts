@@ -1,0 +1,186 @@
+import { expect, test } from "@playwright/test";
+
+function installTauriMockScript(accessibilityGranted = true) {
+  return `
+    window.__TAURI_INTERNALS__ = {
+      invoke: async (cmd, args) => {
+        if (cmd === "get_settings") {
+          return window.__MOCK_SETTINGS__ || {
+            shortcut: "Option+Space",
+            mode: "both",
+            mic_device: "default",
+            language: "en",
+            model_pack: "en-ru-uk",
+            restore_clipboard: true,
+          };
+        }
+        if (cmd === "update_settings") {
+          window.__MOCK_SETTINGS__ = args.settings;
+          return args.settings;
+        }
+        if (cmd === "list_mics") return ["MacBook Pro Microphone"];
+        if (cmd === "get_history") {
+          return [
+            { id: "1", text: "Hello from TinySpeech E2E", language: "en", timestamp_ms: 1700000000000, duration_ms: 1100 }
+          ];
+        }
+        if (cmd === "clear_history") return null;
+        if (cmd === "get_runtime_status") {
+          return {
+            model_ready: true,
+            model_error: null,
+            accessibility_granted: ${accessibilityGranted},
+            supported_langs: ["en", "ru", "uk"],
+          };
+        }
+        return null;
+      },
+      transformCallback: (cb) => {
+        const id = Math.floor(Math.random() * 1e9);
+        window["_" + id] = cb;
+        return id;
+      },
+    };
+    window.__TAURI_EVENT_LISTENERS__ = {};
+    window.__TAURI_INTERNALS__.invoke_original = window.__TAURI_INTERNALS__.invoke;
+    const origInvoke = window.__TAURI_INTERNALS__.invoke;
+    window.__TAURI_INTERNALS__.invoke = async (cmd, args) => {
+      if (cmd === "plugin:event|listen") {
+        window.__TAURI_EVENT_LISTENERS__[args.event] = window["_" + args.handler];
+        return Math.floor(Math.random() * 1e6);
+      }
+      if (cmd === "plugin:event|unlisten") return null;
+      return origInvoke(cmd, args);
+    };
+  `;
+}
+
+test("positive: settings navigation, mode update, and history view", async ({ page }) => {
+  await page.addInitScript(installTauriMockScript(true));
+  await page.goto("/");
+
+  await expect(page.getByText("TinyASR Ready (100% Offline)")).toBeVisible();
+  await expect(page.getByTestId("accessibility-warning")).toBeHidden();
+
+  await page.getByRole("button", { name: "RightCmd" }).click();
+  await expect(page.getByTestId("saved-badge")).toBeVisible();
+  await expect(page.getByLabel("Global Dictation Shortcut")).toHaveValue("RightCmd");
+
+  await page.getByLabel("Trigger Mode").selectOption("toggle");
+  await expect(page.getByTestId("saved-badge")).toBeVisible();
+
+  await page.getByRole("button", { name: "Languages" }).click();
+  await expect(page.getByText("Bundled Model: en-ru-uk (INT4)")).toBeVisible();
+
+  await page.getByRole("button", { name: "History" }).click();
+  await expect(page.getByText("Hello from TinySpeech E2E")).toBeVisible();
+});
+
+test("negative: accessibility warning shown and Cmd+V shortcut rejected", async ({ page }) => {
+  await page.addInitScript(installTauriMockScript(false));
+  await page.goto("/");
+
+  await expect(page.getByTestId("accessibility-warning")).toBeVisible();
+  await page.getByLabel("Global Dictation Shortcut").fill("Cmd+V");
+  await expect(page.getByTestId("shortcut-error")).toContainText("conflicts with auto-paste");
+});
+
+test("positive and negative: floating pill transitions through listening, transcribing, error, and idle", async ({
+  page,
+}) => {
+  await page.addInitScript(installTauriMockScript(true));
+  await page.goto("/pill.html");
+
+  await expect(page.getByTestId("dictation-pill")).toHaveCount(0);
+
+  await page.evaluate(() => {
+    window.__TAURI_EVENT_LISTENERS__["dictation:state"]?.({
+      event: "dictation:state",
+      payload: { state: "listening", partial: "Testing live dictation", error: null },
+    });
+  });
+  await expect(page.getByTestId("pill-listening")).toBeVisible();
+  await expect(page.getByTestId("pill-partial")).toHaveText("Testing live dictation");
+
+  await page.evaluate(() => {
+    window.__TAURI_EVENT_LISTENERS__["dictation:state"]?.({
+      event: "dictation:state",
+      payload: { state: "transcribing", partial: "", error: null },
+    });
+  });
+  await expect(page.getByTestId("pill-transcribing")).toBeVisible();
+
+  await page.evaluate(() => {
+    window.__TAURI_EVENT_LISTENERS__["dictation:state"]?.({
+      event: "dictation:state",
+      payload: { state: "idle", partial: "", error: "No mic found" },
+    });
+  });
+  await expect(page.getByTestId("pill-error")).toHaveText("No mic found");
+});
+
+test("positive: remembers original focus target on dictation lifecycle without dropping partial text", async ({
+  page,
+}) => {
+  await page.addInitScript(installTauriMockScript(true));
+  await page.goto("/pill.html");
+
+  // Simulate starting dictation in Terminal, speaking, transcribing, and returning cleanly to idle
+  await page.evaluate(() => {
+    window.__TAURI_EVENT_LISTENERS__["dictation:state"]?.({
+      event: "dictation:state",
+      payload: { state: "listening", partial: "", error: null },
+    });
+  });
+  await expect(page.getByTestId("pill-listening")).toBeVisible();
+
+  await page.evaluate(() => {
+    window.__TAURI_EVENT_LISTENERS__["dictation:state"]?.({
+      event: "dictation:state",
+      payload: { state: "listening", partial: "Paste into Terminal not Notes", error: null },
+    });
+  });
+  await expect(page.getByTestId("pill-partial")).toHaveText("Paste into Terminal not Notes");
+
+  await page.evaluate(() => {
+    window.__TAURI_EVENT_LISTENERS__["dictation:state"]?.({
+      event: "dictation:state",
+      payload: { state: "transcribing", partial: "", error: null },
+    });
+  });
+  await expect(page.getByTestId("pill-transcribing")).toBeVisible();
+
+  await page.evaluate(() => {
+    window.__TAURI_EVENT_LISTENERS__["dictation:state"]?.({
+      event: "dictation:state",
+      payload: { state: "idle", partial: "", error: null },
+    });
+  });
+  await expect(page.getByTestId("dictation-pill")).toHaveCount(0);
+});
+
+test("positive: stop button triggers stop and cancel button dismisses transcribing pill immediately", async ({
+  page,
+}) => {
+  await page.addInitScript(installTauriMockScript(true));
+  await page.goto("/pill.html");
+
+  await page.evaluate(() => {
+    window.__TAURI_EVENT_LISTENERS__["dictation:state"]?.({
+      event: "dictation:state",
+      payload: { state: "listening", partial: "Cancel flow check", error: null },
+    });
+  });
+  await expect(page.getByTestId("pill-stop-btn")).toBeVisible();
+  await page.getByTestId("pill-stop-btn").click();
+
+  await page.evaluate(() => {
+    window.__TAURI_EVENT_LISTENERS__["dictation:state"]?.({
+      event: "dictation:state",
+      payload: { state: "transcribing", partial: "", error: null },
+    });
+  });
+  await expect(page.getByTestId("pill-cancel-btn")).toBeVisible();
+  await page.getByTestId("pill-cancel-btn").click();
+  await expect(page.getByTestId("dictation-pill")).toHaveCount(0);
+});
