@@ -102,14 +102,27 @@ pub struct AsrEngine {
     models: Arc<Models>,
 }
 
+/// Compute clamped 1..=100 finalization progress percentage without backward jumps.
+pub fn compute_finalize_progress(processed: usize, total: usize, finalizing: bool) -> u8 {
+    if finalizing {
+        return 92;
+    }
+    if total == 0 {
+        return 85;
+    }
+    let ratio = (processed.min(total) as f64) / (total as f64);
+    let pct = (10.0 + ratio * 75.0).round() as i32;
+    pct.clamp(1, 85) as u8
+}
+
 impl AsrEngine {
     /// Load TinyASR and Silero VAD models from disk using tensor streaming (low peak RAM).
     pub fn load_from_paths(asr_path: &Path, vad_path: &Path) -> Result<Self, String> {
         let mut models = Models::load_file(asr_path, vad_path)
             .map_err(|e| format!("Failed to load TinyASR models: {e}"))?;
         let threads = std::thread::available_parallelism()
-            .map(|n| n.get().clamp(2, 4))
-            .unwrap_or(2);
+            .map(|n| n.get().clamp(2, 6))
+            .unwrap_or(4);
         models.set_threads(threads);
         Ok(Self {
             models: Arc::new(models),
@@ -129,7 +142,13 @@ impl AsrEngine {
     }
 
     pub fn new_session(&self, lang: &str) -> Result<Session<'_>, String> {
-        Session::new(&self.models, lang, Options::default())
+        let origin = std::time::Instant::now();
+        let opt = Options {
+            clock: Some(Box::new(move || origin.elapsed().as_secs_f64())),
+            beam: tinyasr::DEFAULT_BEAM,
+            ..Options::default()
+        };
+        Session::new(&self.models, lang, opt)
     }
 }
 
@@ -222,5 +241,15 @@ mod tests {
         tr.apply(session.push(&silence));
         tr.apply(session.finish());
         assert!(tr.final_text().is_empty());
+    }
+
+    #[test]
+    fn positive_and_negative_compute_finalize_progress() {
+        assert_eq!(compute_finalize_progress(0, 10, false), 10);
+        assert_eq!(compute_finalize_progress(5, 10, false), 48);
+        assert_eq!(compute_finalize_progress(10, 10, false), 85);
+        assert_eq!(compute_finalize_progress(15, 10, false), 85);
+        assert_eq!(compute_finalize_progress(0, 0, false), 85);
+        assert_eq!(compute_finalize_progress(0, 0, true), 92);
     }
 }

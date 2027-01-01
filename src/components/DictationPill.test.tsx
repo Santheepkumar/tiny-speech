@@ -121,4 +121,53 @@ describe("DictationPill", () => {
       vi.useRealTimers();
     }
   });
+
+  it("positive and negative: renders clamped 1-100% progress bar without jumping backward", async () => {
+    render(<DictationPill />);
+    await act(async () => {});
+
+    act(() => {
+      listeners.get("dictation:state")?.({
+        state: "transcribing",
+        partial: "",
+        error: null,
+        progress: 0,
+      });
+    });
+    expect(screen.getByTestId("pill-progress-label")).toHaveTextContent("Transcribing 1%");
+    expect(screen.getByTestId("pill-progress-bar")).toHaveStyle({ width: "1%" });
+
+    act(() => {
+      listeners.get("dictation:state")?.({
+        state: "transcribing",
+        partial: "",
+        error: null,
+        progress: 64,
+      });
+    });
+    expect(screen.getByTestId("pill-progress-label")).toHaveTextContent("Transcribing 64%");
+
+    // Backward update must be ignored
+    act(() => {
+      listeners.get("dictation:state")?.({
+        state: "transcribing",
+        partial: "",
+        error: null,
+        progress: 20,
+      });
+    });
+    expect(screen.getByTestId("pill-progress-label")).toHaveTextContent("Transcribing 64%");
+
+    // Over-100 value clamps cleanly to 100%
+    act(() => {
+      listeners.get("dictation:state")?.({
+        state: "transcribing",
+        partial: "",
+        error: null,
+        progress: 150,
+      });
+    });
+    expect(screen.getByTestId("pill-progress-label")).toHaveTextContent("Finishing 100%");
+    expect(screen.getByTestId("pill-progress-bar")).toHaveStyle({ width: "100%" });
+  });
 });

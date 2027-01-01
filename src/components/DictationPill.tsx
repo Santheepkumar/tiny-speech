@@ -10,6 +10,7 @@ export function DictationPill() {
   const [partial, setPartial] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [rms, setRms] = useState(0);
+  const [progress, setProgress] = useState<number | null>(null);
   const [slowTranscribe, setSlowTranscribe] = useState(false);
 
   useEffect(() => {
@@ -21,6 +22,12 @@ export function DictationPill() {
       setState(payload.state);
       setPartial(payload.partial);
       setError(payload.error);
+      if (payload.state === "idle" || payload.state === "listening") {
+        setProgress(null);
+      } else if (typeof payload.progress === "number" && Number.isFinite(payload.progress)) {
+        const clamped = Math.max(1, Math.min(100, Math.round(payload.progress)));
+        setProgress((prev) => (prev === null ? clamped : Math.max(prev, clamped)));
+      }
       if (payload.state === "idle") {
         setRms(0);
       }
@@ -56,10 +63,17 @@ export function DictationPill() {
     return null;
   }
 
+  const label =
+    progress !== null
+      ? `${slowTranscribe || progress >= 90 ? "Finishing" : "Transcribing"} ${progress}%`
+      : slowTranscribe
+        ? "Finishing up..."
+        : "Transcribing...";
+
   return (
     <div
       data-testid="dictation-pill"
-      className="h-[52px] w-[272px] mx-auto mt-1 rounded-full bg-zinc-950/92 border border-zinc-700/70 shadow-2xl px-3.5 flex items-center gap-3 text-zinc-100 backdrop-blur-md"
+      className="relative overflow-hidden h-[52px] w-[272px] mx-auto mt-1 rounded-full bg-zinc-950/92 border border-zinc-700/70 shadow-2xl px-3.5 flex items-center gap-3 text-zinc-100 backdrop-blur-md"
     >
       {error ? (
         <span data-testid="pill-error" className="text-xs text-rose-400 truncate w-full text-center">
@@ -68,8 +82,8 @@ export function DictationPill() {
       ) : state === "transcribing" ? (
         <div data-testid="pill-transcribing" className="flex items-center gap-2.5 w-full min-w-0">
           <Loader2 className="w-4 h-4 text-indigo-400 animate-spin shrink-0" />
-          <span className="text-xs font-medium text-zinc-200 flex-1 truncate">
-            {slowTranscribe ? "Finishing up..." : "Transcribing..."}
+          <span data-testid="pill-progress-label" className="text-xs font-medium text-zinc-200 flex-1 truncate tabular-nums">
+            {label}
           </span>
           <button
             type="button"
@@ -77,6 +91,7 @@ export function DictationPill() {
             data-testid="pill-cancel-btn"
             onClick={() => {
               setState("idle");
+              setProgress(null);
               invokeCmd<void>("cancel_dictation").catch(() => {});
             }}
             className="w-5 h-5 rounded-full bg-zinc-800 hover:bg-rose-500/20 text-zinc-400 hover:text-rose-400 flex items-center justify-center shrink-0 transition-colors"
@@ -113,6 +128,15 @@ export function DictationPill() {
           >
             <Square className="w-2.5 h-2.5 fill-current" />
           </button>
+        </div>
+      )}
+      {state === "transcribing" && !error && (
+        <div className="absolute bottom-0 left-0 right-0 h-[2px] bg-zinc-800/70">
+          <div
+            data-testid="pill-progress-bar"
+            className="h-full bg-indigo-400 transition-all duration-150"
+            style={{ width: `${progress ?? 8}%` }}
+          />
         </div>
       )}
     </div>

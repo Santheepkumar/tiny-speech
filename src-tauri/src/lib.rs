@@ -5,19 +5,19 @@ pub mod hotkey;
 pub mod paste;
 pub mod state;
 
-use asr::{ensure_uncompressed_model, AsrEngine, SessionTranscript};
+use asr::{compute_finalize_progress, ensure_uncompressed_model, AsrEngine, SessionTranscript};
 use audio::{list_input_devices, start_capture, AudioCaptureHandle};
 use history::{AppSettings, AppStore, HistoryEntry};
 use hotkey::{spawn_global_hotkey_listener, validate_shortcut, ParsedShortcut};
 use paste::{
-    check_accessibility_permission, deliver_transcription, frontmost_app_info,
+    check_accessibility_permission, deliver_transcription, frontmost_app_info, log_paste_diag,
     request_accessibility_permission, FrontmostAppInfo,
 };
 use state::{DictationState, DictationStateMachine};
 
 use serde::Serialize;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -35,6 +35,7 @@ struct PillStatePayload {
     state: DictationState,
     partial: String,
     error: Option<String>,
+    progress: Option<u8>,
 }
 
 #[derive(Clone, Serialize)]
@@ -66,7 +67,25 @@ pub struct AppRuntime {
 }
 
 fn emit_pill_state(app: &AppHandle, state: DictationState, partial: String, error: Option<String>) {
-    let _ = app.emit("dictation:state", PillStatePayload { state, partial, error });
+    emit_pill_state_progress(app, state, partial, error, None);
+}
+
+fn emit_pill_state_progress(
+    app: &AppHandle,
+    state: DictationState,
+    partial: String,
+    error: Option<String>,
+    progress: Option<u8>,
+) {
+    let _ = app.emit(
+        "dictation:state",
+        PillStatePayload {
+            state,
+            partial,
+            error,
+            progress,
+        },
+    );
     let should_show = matches!(state, DictationState::Listening | DictationState::Transcribing);
     let rt = app.state::<AppRuntime>();
     let was_visible = rt.pill_visible.swap(should_show, Ordering::SeqCst);
@@ -169,6 +188,9 @@ fn begin_dictation(app: &AppHandle) {
     *runtime.start_app.lock().unwrap() = frontmost_app_info(app);
 
     let (tx, rx) = mpsc::channel::<AudioMsg>();
+    let pending_chunks = Arc::new(AtomicUsize::new(0));
+    let pending_worker = Arc::clone(&pending_chunks);
+    let pending_audio = Arc::clone(&pending_chunks);
     *runtime.audio_tx.lock().unwrap() = Some(tx.clone());
 
     let app_for_worker = app.clone();
@@ -190,6 +212,10 @@ fn begin_dictation(app: &AppHandle) {
 
         let mut transcript = SessionTranscript::default();
         let mut last_partial = String::new();
+        let mut drain_total: Option<usize> = None;
+        let mut drain_processed: usize = 0;
+        let mut last_progress: u8 = 0;
+        let mut stop_started_at: Option<Instant> = None;
 
         while let Ok(msg) = rx.recv() {
             let (is_active, stop_req) = {
@@ -200,11 +226,31 @@ fn begin_dictation(app: &AppHandle) {
             if !is_active {
                 return;
             }
+            if stop_req && stop_started_at.is_none() {
+                stop_started_at = Some(Instant::now());
+            }
             match msg {
                 AudioMsg::Samples(chunk) => {
+                    pending_worker.fetch_sub(1, Ordering::SeqCst);
                     let events = session.push(&chunk);
                     transcript.apply(events);
-                    if !stop_req {
+                    if stop_req {
+                        let total = *drain_total.get_or_insert_with(|| {
+                            pending_worker.load(Ordering::SeqCst).saturating_add(1)
+                        });
+                        drain_processed = drain_processed.saturating_add(1);
+                        let pct = compute_finalize_progress(drain_processed, total, false);
+                        if pct > last_progress {
+                            last_progress = pct;
+                            emit_pill_state_progress(
+                                &app_for_worker,
+                                DictationState::Transcribing,
+                                String::new(),
+                                None,
+                                Some(pct),
+                            );
+                        }
+                    } else {
                         let current = transcript.current_text();
                         if current != last_partial {
                             last_partial = current.clone();
@@ -226,10 +272,37 @@ fn begin_dictation(app: &AppHandle) {
             return;
         }
 
+        let finalize_start = stop_started_at.unwrap_or_else(Instant::now);
+        emit_pill_state_progress(
+            &app_for_worker,
+            DictationState::Transcribing,
+            String::new(),
+            None,
+            Some(92),
+        );
+
         // Finalize with full-context re-decode
         transcript.apply(session.finish());
         let final_text = transcript.final_text();
         let duration_ms = started.elapsed().as_millis() as u64;
+        let finalize_ms = finalize_start.elapsed().as_millis() as u64;
+        let rtf = if duration_ms > 0 {
+            finalize_ms as f64 / duration_ms as f64
+        } else {
+            0.0
+        };
+        log_paste_diag(&format!(
+            "[perf] audio_ms={duration_ms} finalize_ms={finalize_ms} rtf={rtf:.3} chars={}",
+            final_text.len()
+        ));
+
+        emit_pill_state_progress(
+            &app_for_worker,
+            DictationState::Transcribing,
+            String::new(),
+            None,
+            Some(100),
+        );
 
         let rt = app_for_worker.state::<AppRuntime>();
         if !rt.sm.lock().unwrap().is_session_active(session_id) {
@@ -302,7 +375,10 @@ fn begin_dictation(app: &AppHandle) {
     let mut last_rms_emit = Instant::now();
     let mic_opt = if mic == "default" { None } else { Some(mic.as_str()) };
     match start_capture(mic_opt, move |samples, rms| {
-        let _ = tx.send(AudioMsg::Samples(samples.to_vec()));
+        pending_audio.fetch_add(1, Ordering::SeqCst);
+        if tx.send(AudioMsg::Samples(samples.to_vec())).is_err() {
+            pending_audio.fetch_sub(1, Ordering::SeqCst);
+        }
         if last_rms_emit.elapsed().as_millis() >= 33 {
             last_rms_emit = Instant::now();
             let _ = app_for_audio.emit("audio:level", AudioLevelPayload { rms });

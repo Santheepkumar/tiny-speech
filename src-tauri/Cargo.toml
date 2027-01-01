@@ -29,6 +29,9 @@ tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
 hound = "3.5"
 tempfile = "3.14"
 
+[profile.dev.package.tinyasr]
+opt-level = 3
+
 [profile.release]
 opt-level = 3
 lto = "thin"

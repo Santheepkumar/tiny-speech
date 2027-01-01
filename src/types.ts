@@ -29,6 +29,7 @@ export interface PillStatePayload {
   state: DictationState;
   partial: string;
   error: string | null;
+  progress?: number | null;
 }
 
 export interface AudioLevelPayload {

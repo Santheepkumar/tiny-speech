@@ -184,3 +184,34 @@ test("positive: stop button triggers stop and cancel button dismisses transcribi
   await page.getByTestId("pill-cancel-btn").click();
   await expect(page.getByTestId("dictation-pill")).toHaveCount(0);
 });
+
+test("positive: shows 1-100% progress bar inside fixed 272x52 pill during finalization", async ({
+  page,
+}) => {
+  await page.addInitScript(installTauriMockScript(true));
+  await page.goto("/pill.html");
+
+  await page.evaluate(() => {
+    window.__TAURI_EVENT_LISTENERS__["dictation:state"]?.({
+      event: "dictation:state",
+      payload: { state: "transcribing", partial: "", error: null, progress: 42 },
+    });
+  });
+
+  const pill = page.getByTestId("dictation-pill");
+  await expect(page.getByTestId("pill-progress-label")).toHaveText("Transcribing 42%");
+  const boxBefore = await pill.boundingBox();
+  expect(boxBefore?.width).toBe(272);
+  expect(boxBefore?.height).toBe(52);
+
+  await page.evaluate(() => {
+    window.__TAURI_EVENT_LISTENERS__["dictation:state"]?.({
+      event: "dictation:state",
+      payload: { state: "transcribing", partial: "", error: null, progress: 92 },
+    });
+  });
+  await expect(page.getByTestId("pill-progress-label")).toHaveText("Finishing 92%");
+  const boxAfter = await pill.boundingBox();
+  expect(boxAfter?.width).toBe(272);
+  expect(boxAfter?.height).toBe(52);
+});
