@@ -8,6 +8,7 @@ export interface AppSettings {
   language: string;
   model_pack: string;
   restore_clipboard: boolean;
+  idle_unload_minutes?: number;
 }
 
 export interface HistoryEntry {
@@ -23,6 +24,9 @@ export interface RuntimeStatus {
   model_error: string | null;
   accessibility_granted: boolean;
   supported_langs: string[];
+  platform?: string;
+  auto_paste_supported?: boolean;
+  model_loaded?: boolean;
 }
 
 export interface PillStatePayload {
@@ -55,10 +59,16 @@ const SIDE_MODIFIERS = new Set([
   "leftcommand",
   "leftmeta",
   "lcmd",
+  "leftwin",
+  "lwin",
+  "leftsuper",
   "rightcmd",
   "rightcommand",
   "rightmeta",
   "rcmd",
+  "rightwin",
+  "rwin",
+  "rightsuper",
   "leftshift",
   "lshift",
   "rightshift",
@@ -122,24 +132,28 @@ export function validateShortcutClient(shortcut: string): string | null {
 }
 
 /** Convert a browser KeyboardEvent into a normalized TinySpeech shortcut string. */
-export function shortcutFromKeyboardEvent(e: {
-  code: string;
-  key: string;
-  altKey: boolean;
-  ctrlKey: boolean;
-  metaKey: boolean;
-  shiftKey: boolean;
-}): string | null {
-  // Standalone side-specific modifier press (e.g., MetaRight -> RightCmd, AltRight -> RightOption)
+export function shortcutFromKeyboardEvent(
+  e: {
+    code: string;
+    key: string;
+    altKey: boolean;
+    ctrlKey: boolean;
+    metaKey: boolean;
+    shiftKey: boolean;
+  },
+  platform = "macos"
+): string | null {
+  const isMac = platform === "macos";
+  // Standalone side-specific modifier press (e.g., MetaRight -> RightCmd/RightWin, AltRight -> RightOption/RightAlt)
   switch (e.code) {
     case "MetaRight":
-      return "RightCmd";
+      return isMac ? "RightCmd" : "RightWin";
     case "MetaLeft":
-      return "LeftCmd";
+      return isMac ? "LeftCmd" : "LeftWin";
     case "AltRight":
-      return "RightOption";
+      return isMac ? "RightOption" : "RightAlt";
     case "AltLeft":
-      return "LeftOption";
+      return isMac ? "LeftOption" : "LeftAlt";
     case "ControlRight":
       return "RightCtrl";
     case "ControlLeft":
@@ -151,9 +165,9 @@ export function shortcutFromKeyboardEvent(e: {
   }
 
   const parts: string[] = [];
-  if (e.metaKey) parts.push("Cmd");
+  if (e.metaKey) parts.push(isMac ? "Cmd" : "Win");
   if (e.ctrlKey) parts.push("Ctrl");
-  if (e.altKey) parts.push("Option");
+  if (e.altKey) parts.push(isMac ? "Option" : "Alt");
   if (e.shiftKey) parts.push("Shift");
 
   let keyLabel = "";

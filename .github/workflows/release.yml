@@ -1,0 +1,37 @@
+name: Release
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      force_release:
+        description: 'Rebuild and overwrite release even if the version tag already exists'
+        type: boolean
+        default: false
+      draft:
+        description: 'Create release as draft'
+        type: boolean
+        default: false
+      prerelease:
+        description: 'Mark release as prerelease'
+        type: boolean
+        default: false
+      run_tests:
+        description: 'Run frontend and Rust tests before building'
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    uses: ./.github/workflows/reusable-tauri-release.yml
+    with:
+      run_tests: ${{ github.event_name != 'workflow_dispatch' || inputs.run_tests }}
+      draft: ${{ github.event_name == 'workflow_dispatch' && inputs.draft || false }}
+      prerelease: ${{ github.event_name == 'workflow_dispatch' && inputs.prerelease || false }}
+      force_release: ${{ github.event_name == 'workflow_dispatch' && inputs.force_release || false }}
+    secrets: inherit

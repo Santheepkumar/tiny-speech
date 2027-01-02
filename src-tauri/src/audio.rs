@@ -234,7 +234,7 @@ pub fn start_capture(
                         }
                     }
                 } else {
-                    std::thread::sleep(std::time::Duration::from_millis(12));
+                    std::thread::sleep(std::time::Duration::from_millis(25));
                 }
             }
             loop {

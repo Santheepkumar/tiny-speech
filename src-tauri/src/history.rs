@@ -4,6 +4,10 @@ use std::path::Path;
 
 pub const MAX_HISTORY_ENTRIES: usize = 50;
 
+pub fn default_idle_unload_minutes() -> u32 {
+    10
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct AppSettings {
     pub shortcut: String,
@@ -12,6 +16,8 @@ pub struct AppSettings {
     pub language: String,
     pub model_pack: String,
     pub restore_clipboard: bool,
+    #[serde(default = "default_idle_unload_minutes")]
+    pub idle_unload_minutes: u32,
 }
 
 impl Default for AppSettings {
@@ -27,6 +33,7 @@ impl Default for AppSettings {
             language: "en".to_string(),
             model_pack: "en-ru-uk".to_string(),
             restore_clipboard: true,
+            idle_unload_minutes: default_idle_unload_minutes(),
         }
     }
 }
@@ -130,5 +137,27 @@ mod tests {
         let corrupt = dir.path().join("corrupt.json");
         std::fs::write(&corrupt, "{ invalid json !!!").unwrap();
         assert_eq!(AppStore::load_from_path(&corrupt), AppStore::default());
+    }
+
+    #[test]
+    fn positive_legacy_settings_json_without_idle_unload_deserializes_with_default() {
+        let legacy = r#"{
+            "settings": {
+                "shortcut": "RightCmd",
+                "mode": "both",
+                "mic_device": "default",
+                "language": "en",
+                "model_pack": "en-ru-uk",
+                "restore_clipboard": true
+            },
+            "history": []
+        }"#;
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("state.json");
+        std::fs::write(&path, legacy).unwrap();
+
+        let loaded = AppStore::load_from_path(&path);
+        assert_eq!(loaded.settings.shortcut, "RightCmd");
+        assert_eq!(loaded.settings.idle_unload_minutes, 10);
     }
 }

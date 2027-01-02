@@ -5,14 +5,28 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tinyasr::{Event, Models, Options, Session, Word};
 
-/// Stream-decompress a `.gz` model file to `out_path` if it doesn't already exist.
+/// Stream-decompress a `.gz` model file to `out_path` if it doesn't already exist
+/// or if the source `.gz` size changed since the last extraction.
 /// Uses buffered streaming I/O and atomic rename so partial files never corrupt disk state.
 pub fn ensure_uncompressed_model(gz_path: &Path, out_path: &Path) -> Result<PathBuf, String> {
-    if out_path.exists() && out_path.metadata().map(|m| m.len() > 0).unwrap_or(false) {
-        return Ok(out_path.to_path_buf());
-    }
     if !gz_path.exists() {
         return Err(format!("Missing compressed model at {}", gz_path.display()));
+    }
+    let gz_len = gz_path
+        .metadata()
+        .map_err(|e| format!("Failed to stat {}: {e}", gz_path.display()))?
+        .len();
+    let marker_path = out_path.with_extension("gzlen");
+    let marker_matches = std::fs::read_to_string(&marker_path)
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .is_some_and(|saved| saved == gz_len);
+
+    if out_path.exists()
+        && out_path.metadata().map(|m| m.len() > 0).unwrap_or(false)
+        && marker_matches
+    {
+        return Ok(out_path.to_path_buf());
     }
     if let Some(parent) = out_path.parent() {
         std::fs::create_dir_all(parent)
@@ -35,6 +49,7 @@ pub fn ensure_uncompressed_model(gz_path: &Path, out_path: &Path) -> Result<Path
 
     std::fs::rename(&tmp_path, out_path)
         .map_err(|e| format!("Failed to finalize model {}: {e}", out_path.display()))?;
+    let _ = std::fs::write(&marker_path, gz_len.to_string());
     Ok(out_path.to_path_buf())
 }
 
@@ -121,8 +136,8 @@ impl AsrEngine {
         let mut models = Models::load_file(asr_path, vad_path)
             .map_err(|e| format!("Failed to load TinyASR models: {e}"))?;
         let threads = std::thread::available_parallelism()
-            .map(|n| n.get().clamp(2, 6))
-            .unwrap_or(4);
+            .map(|n| n.get().clamp(2, 4))
+            .unwrap_or(2);
         models.set_threads(threads);
         Ok(Self {
             models: Arc::new(models),
@@ -251,5 +266,31 @@ mod tests {
         assert_eq!(compute_finalize_progress(15, 10, false), 85);
         assert_eq!(compute_finalize_progress(0, 0, false), 85);
         assert_eq!(compute_finalize_progress(0, 0, true), 92);
+    }
+
+    #[test]
+    fn positive_model_cache_reextracts_when_source_gz_changes() {
+        use flate2::write::GzEncoder;
+        use flate2::Compression;
+
+        let dir = TempDir::new().unwrap();
+        let gz = dir.path().join("model.tzf.gz");
+        let out = dir.path().join("model.tzf");
+
+        let write_gz = |payload: &[u8]| {
+            let f = File::create(&gz).unwrap();
+            let mut enc = GzEncoder::new(f, Compression::default());
+            enc.write_all(payload).unwrap();
+            enc.finish().unwrap();
+        };
+
+        write_gz(b"version-1-payload");
+        let p1 = ensure_uncompressed_model(&gz, &out).unwrap();
+        assert_eq!(std::fs::read(&p1).unwrap(), b"version-1-payload");
+
+        // Updated model with different compressed byte length must invalidate cache
+        write_gz(b"version-2-longer-model-payload-data");
+        let p2 = ensure_uncompressed_model(&gz, &out).unwrap();
+        assert_eq!(std::fs::read(&p2).unwrap(), b"version-2-longer-model-payload-data");
     }
 }

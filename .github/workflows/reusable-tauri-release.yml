@@ -1,0 +1,320 @@
+name: Reusable Tauri Release
+
+on:
+  workflow_call:
+    inputs:
+      config_path:
+        description: 'Path to tauri.conf.json relative to working_directory'
+        type: string
+        default: 'src-tauri/tauri.conf.json'
+      working_directory:
+        description: 'Repository root directory for frontend and Tauri commands'
+        type: string
+        default: '.'
+      tauri_dir:
+        description: 'Path to the Tauri Rust crate'
+        type: string
+        default: 'src-tauri'
+      run_tests:
+        description: 'Run frontend and Rust tests before building installers'
+        type: boolean
+        default: true
+      draft:
+        description: 'Create the GitHub Release as a draft'
+        type: boolean
+        default: false
+      prerelease:
+        description: 'Mark the GitHub Release as a prerelease'
+        type: boolean
+        default: false
+      force_release:
+        description: 'Rebuild and overwrite release assets even if the version tag already exists'
+        type: boolean
+        default: false
+      node_version:
+        description: 'Node.js version to use'
+        type: string
+        default: '22'
+    secrets:
+      APPLE_CERTIFICATE:
+        required: false
+      APPLE_CERTIFICATE_PASSWORD:
+        required: false
+      APPLE_SIGNING_IDENTITY:
+        required: false
+      APPLE_ID:
+        required: false
+      APPLE_PASSWORD:
+        required: false
+      APPLE_TEAM_ID:
+        required: false
+      WINDOWS_CERTIFICATE:
+        required: false
+      WINDOWS_CERTIFICATE_PASSWORD:
+        required: false
+
+jobs:
+  check-release:
+    name: Check Release Version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      product_name: ${{ steps.meta.outputs.product_name }}
+      should_release: ${{ steps.check.outputs.should_release }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Read app metadata from Tauri config
+        id: meta
+        working-directory: ${{ inputs.working_directory }}
+        shell: bash
+        run: |
+          VERSION=$(jq -r '.version' "${{ inputs.config_path }}")
+          PRODUCT_NAME=$(jq -r '.productName' "${{ inputs.config_path }}")
+          if [ -z "$VERSION" ] || [ "$VERSION" = "null" ]; then
+            echo "Failed to read version from ${{ inputs.config_path }}" >&2
+            exit 1
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "tag=v$VERSION" >> "$GITHUB_OUTPUT"
+          echo "product_name=$PRODUCT_NAME" >> "$GITHUB_OUTPUT"
+
+      - name: Check if release already exists
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          FORCE: ${{ inputs.force_release }}
+        shell: bash
+        run: |
+          if [ "$FORCE" = "true" ]; then
+            echo "Force release requested for $TAG."
+            echo "should_release=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if IS_DRAFT=$(gh release view "$TAG" --json isDraft --jq '.isDraft' 2>/dev/null); then
+            if [ "$IS_DRAFT" = "true" ]; then
+              echo "Draft release exists for $TAG; proceeding to build and update."
+              echo "should_release=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "Published release $TAG already exists. Skipping build (bump version or pass force_release=true to rebuild)."
+              echo "should_release=false" >> "$GITHUB_OUTPUT"
+            fi
+          else
+            echo "No release found for $TAG; proceeding to build and publish."
+            echo "should_release=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  test:
+    name: Pre-Release Tests
+    needs: check-release
+    if: needs.check-release.outputs.should_release == 'true' && inputs.run_tests
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ inputs.node_version }}
+          cache: 'npm'
+          cache-dependency-path: ${{ inputs.working_directory }}/package-lock.json
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust dependencies
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: '${{ inputs.tauri_dir }} -> target'
+          key: 'linux-test'
+
+      - name: Install Linux system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            libasound2-dev \
+            libx11-dev \
+            libxtst-dev \
+            libxi-dev \
+            libxkbcommon-dev \
+            libxdo-dev \
+            libdbus-1-dev \
+            libssl-dev \
+            libgtk-3-dev \
+            patchelf
+
+      - name: Install frontend dependencies
+        working-directory: ${{ inputs.working_directory }}
+        run: npm ci
+
+      - name: Run frontend unit tests
+        working-directory: ${{ inputs.working_directory }}
+        run: npm test
+
+      - name: Run Rust unit & integration tests
+        working-directory: ${{ inputs.tauri_dir }}
+        run: cargo test
+
+  build:
+    name: Build (${{ matrix.platform }})
+    needs: [check-release, test]
+    if: |
+      always() &&
+      needs.check-release.outputs.should_release == 'true' &&
+      (needs.test.result == 'success' || needs.test.result == 'skipped')
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: macos-aarch64
+            os: macos-latest
+            target: aarch64-apple-darwin
+            bundles: dmg
+          - platform: macos-x86_64
+            os: macos-latest
+            target: x86_64-apple-darwin
+            bundles: dmg
+          - platform: windows-x64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            bundles: nsis,msi
+          - platform: linux-x64
+            os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            bundles: appimage,deb,rpm
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ inputs.node_version }}
+          cache: 'npm'
+          cache-dependency-path: ${{ inputs.working_directory }}/package-lock.json
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Rust dependencies
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: '${{ inputs.tauri_dir }} -> target'
+          key: ${{ matrix.platform }}
+
+      - name: Install Linux system dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            libasound2-dev \
+            libx11-dev \
+            libxtst-dev \
+            libxi-dev \
+            libxkbcommon-dev \
+            libxdo-dev \
+            libdbus-1-dev \
+            libssl-dev \
+            libgtk-3-dev \
+            patchelf \
+            rpm
+
+      - name: Install frontend dependencies
+        working-directory: ${{ inputs.working_directory }}
+        run: npm ci
+
+      - name: Build Tauri bundles
+        working-directory: ${{ inputs.working_directory }}
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE }}
+          WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+          TAURI_BUNDLER_NEW_SIG_FORMAT: 'true'
+        run: npx tauri build --target ${{ matrix.target }} --bundles ${{ matrix.bundles }} --ci
+
+      - name: Stage installer artifacts
+        shell: bash
+        run: |
+          BUNDLE_ROOT="${{ inputs.tauri_dir }}/target/${{ matrix.target }}/release/bundle"
+          OUT_DIR="release-artifacts"
+          mkdir -p "$OUT_DIR"
+
+          shopt -s nullglob
+          for ext in dmg exe msi AppImage deb rpm; do
+            while IFS= read -r -d '' file; do
+              cp -v "$file" "$OUT_DIR/"
+            done < <(find "$BUNDLE_ROOT" -type f -name "*.${ext}" -print0)
+          done
+
+          if [ -z "$(ls -A "$OUT_DIR")" ]; then
+            echo "Error: No installer artifacts found under $BUNDLE_ROOT" >&2
+            exit 1
+          fi
+          ls -lh "$OUT_DIR"
+
+      - name: Upload installer artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: installers-${{ matrix.platform }}
+          path: release-artifacts/*
+          if-no-files-found: error
+          retention-days: 7
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [check-release, build]
+    if: needs.check-release.outputs.should_release == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download all installer artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: installers-*
+          path: dist-artifacts
+          merge-multiple: true
+
+      - name: Verify artifacts and generate SHA256SUMS.txt
+        shell: bash
+        run: |
+          cd dist-artifacts
+          ls -lh
+          for pattern in "*.dmg" "*.exe" "*.msi" "*.AppImage" "*.deb" "*.rpm"; do
+            if ! compgen -G "$pattern" > /dev/null; then
+              echo "Error: Expected artifact matching $pattern is missing!" >&2
+              exit 1
+            fi
+          done
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create and publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.check-release.outputs.tag }}
+          name: ${{ needs.check-release.outputs.product_name }} ${{ needs.check-release.outputs.tag }}
+          draft: ${{ inputs.draft }}
+          prerelease: ${{ inputs.prerelease }}
+          generate_release_notes: true
+          overwrite_files: true
+          files: dist-artifacts/*

@@ -18,7 +18,8 @@ import {
   type TriggerMode,
 } from "../types";
 
-const SHORTCUT_PRESETS = ["Option+Space", "RightOption", "RightCmd", "F5"];
+const MAC_SHORTCUT_PRESETS = ["Option+Space", "RightOption", "RightCmd", "F5"];
+const DESKTOP_SHORTCUT_PRESETS = ["Alt+Space", "Ctrl+Space", "RightCtrl", "F5"];
 
 type Tab = "general" | "languages" | "history";
 
@@ -29,6 +30,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   language: "en",
   model_pack: "en-ru-uk",
   restore_clipboard: true,
+  idle_unload_minutes: 10,
 };
 
 export function SettingsWindow() {
@@ -90,13 +92,48 @@ export function SettingsWindow() {
     };
   }, [loadAll]);
 
+  const currentPlatform = status.platform ?? "macos";
+  const isMac = currentPlatform === "macos";
+  const isWaylandNoPaste =
+    currentPlatform === "linux-wayland" && status.auto_paste_supported === false;
+  const shortcutPresets = isMac ? MAC_SHORTCUT_PRESETS : DESKTOP_SHORTCUT_PRESETS;
+
   useEffect(() => {
-    if (status.accessibility_granted) return;
-    const timer = setInterval(() => {
-      invokeCmd<RuntimeStatus>("get_runtime_status").then(setStatus).catch(() => {});
-    }, 2000);
-    return () => clearInterval(timer);
-  }, [status.accessibility_granted]);
+    if (!isMac || status.accessibility_granted) return;
+
+    let timer: ReturnType<typeof setInterval> | null = null;
+    const poll = () => {
+      if (!document.hidden) {
+        invokeCmd<RuntimeStatus>("get_runtime_status").then(setStatus).catch(() => {});
+      }
+    };
+    const startPolling = () => {
+      if (!timer && !document.hidden) {
+        timer = setInterval(poll, 2000);
+      }
+    };
+    const stopPolling = () => {
+      if (timer) {
+        clearInterval(timer);
+        timer = null;
+      }
+    };
+    const onVisibilityChange = () => {
+      if (document.hidden) {
+        stopPolling();
+      } else {
+        poll();
+        startPolling();
+      }
+    };
+
+    startPolling();
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      stopPolling();
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
+  }, [isMac, status.accessibility_granted]);
 
   useEffect(() => {
     if (!recordingShortcut) return;
@@ -109,14 +146,25 @@ export function SettingsWindow() {
         setRecordingShortcut(false);
         return;
       }
-      const mapped = shortcutFromKeyboardEvent(e);
+      const mapped = shortcutFromKeyboardEvent(e, currentPlatform);
       if (!mapped) return;
 
       // If it's a standalone modifier (e.g. RightCmd), wait for keyup in case user is adding a second key
       if (
-        ["RightCmd", "LeftCmd", "RightOption", "LeftOption", "RightCtrl", "LeftCtrl", "RightShift", "LeftShift"].includes(
-          mapped
-        )
+        [
+          "RightCmd",
+          "LeftCmd",
+          "RightWin",
+          "LeftWin",
+          "RightOption",
+          "LeftOption",
+          "RightAlt",
+          "LeftAlt",
+          "RightCtrl",
+          "LeftCtrl",
+          "RightShift",
+          "LeftShift",
+        ].includes(mapped)
       ) {
         pendingModifier = mapped;
         return;
@@ -142,7 +190,7 @@ export function SettingsWindow() {
       window.removeEventListener("keydown", onKeyDown, true);
       window.removeEventListener("keyup", onKeyUp, true);
     };
-  }, [recordingShortcut, settings]);
+  }, [recordingShortcut, settings, currentPlatform]);
 
   const handleSaveSettings = async (next: AppSettings) => {
     const err = validateShortcutClient(next.shortcut);
@@ -194,7 +242,9 @@ export function SettingsWindow() {
             <h1 className="text-sm font-semibold tracking-tight">TinySpeech</h1>
             <p className="text-xs text-zinc-400">
               {status.model_ready
-                ? "TinyASR Ready (100% Offline)"
+                ? status.model_loaded === false
+                  ? "TinyASR Ready (Idle Sleep · Saves Battery)"
+                  : "TinyASR Ready (100% Offline)"
                 : status.model_error
                   ? `Model error: ${status.model_error}`
                   : "Loading TinyASR model..."}
@@ -208,7 +258,7 @@ export function SettingsWindow() {
         )}
       </header>
 
-      {!status.accessibility_granted && (
+      {isMac && !status.accessibility_granted && (
         <div
           data-testid="accessibility-warning"
           className="mx-5 mt-4 p-3 rounded-lg bg-amber-500/10 border border-amber-500/30 flex items-center justify-between gap-3 text-xs text-amber-200"
@@ -226,6 +276,19 @@ export function SettingsWindow() {
           >
             Grant Access
           </button>
+        </div>
+      )}
+
+      {isWaylandNoPaste && (
+        <div
+          data-testid="wayland-notice"
+          className="mx-5 mt-4 p-3 rounded-lg bg-sky-500/10 border border-sky-500/30 flex items-start gap-2.5 text-xs text-sky-200"
+        >
+          <AlertTriangle className="w-4 h-4 text-sky-400 shrink-0 mt-0.5" />
+          <span>
+            Wayland session detected: transcriptions will be copied to your clipboard automatically
+            when compositor input injection is restricted.
+          </span>
         </div>
       )}
 
@@ -264,7 +327,11 @@ export function SettingsWindow() {
                   type="text"
                   value={settings.shortcut}
                   onChange={(e) => handleSaveSettings({ ...settings, shortcut: e.target.value })}
-                  placeholder="Option+Space, RightCmd, RightOption, F5"
+                  placeholder={
+                    isMac
+                      ? "Option+Space, RightCmd, RightOption, F5"
+                      : "Alt+Space, Ctrl+Space, RightCtrl, F5"
+                  }
                   className="flex-1 rounded-lg bg-zinc-900 border border-zinc-800 px-3 py-2 text-sm text-zinc-100 focus:outline-none focus:border-indigo-500"
                 />
                 <button
@@ -281,7 +348,7 @@ export function SettingsWindow() {
                 </button>
               </div>
               <div className="flex flex-wrap gap-1.5 mt-2">
-                {SHORTCUT_PRESETS.map((preset) => (
+                {shortcutPresets.map((preset) => (
                   <button
                     key={preset}
                     type="button"
@@ -337,6 +404,28 @@ export function SettingsWindow() {
                     {m}
                   </option>
                 ))}
+              </select>
+            </div>
+
+            <div>
+              <label htmlFor="idle-unload-select" className="block text-xs font-medium text-zinc-300 mb-1.5">
+                Battery Saver (Idle Model Unload)
+              </label>
+              <select
+                id="idle-unload-select"
+                value={settings.idle_unload_minutes ?? 10}
+                onChange={(e) =>
+                  handleSaveSettings({
+                    ...settings,
+                    idle_unload_minutes: Number(e.target.value),
+                  })
+                }
+                className="w-full rounded-lg bg-zinc-900 border border-zinc-800 px-3 py-2 text-sm text-zinc-100 focus:outline-none focus:border-indigo-500"
+              >
+                <option value={0}>Keep Loaded (Instant Wake)</option>
+                <option value={5}>Unload after 5 minutes idle</option>
+                <option value={10}>Unload after 10 minutes idle (Recommended)</option>
+                <option value={30}>Unload after 30 minutes idle</option>
               </select>
             </div>
 

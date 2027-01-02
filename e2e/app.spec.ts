@@ -1,17 +1,23 @@
 import { expect, test } from "@playwright/test";
 
-function installTauriMockScript(accessibilityGranted = true) {
+function installTauriMockScript(
+  accessibilityGranted = true,
+  platform = "macos",
+  autoPasteSupported = true,
+  modelLoaded = true
+) {
   return `
     window.__TAURI_INTERNALS__ = {
       invoke: async (cmd, args) => {
         if (cmd === "get_settings") {
           return window.__MOCK_SETTINGS__ || {
-            shortcut: "Option+Space",
+            shortcut: ${platform === "macos" ? '"Option+Space"' : '"Alt+Space"'},
             mode: "both",
             mic_device: "default",
             language: "en",
             model_pack: "en-ru-uk",
             restore_clipboard: true,
+            idle_unload_minutes: 10,
           };
         }
         if (cmd === "update_settings") {
@@ -31,6 +37,9 @@ function installTauriMockScript(accessibilityGranted = true) {
             model_error: null,
             accessibility_granted: ${accessibilityGranted},
             supported_langs: ["en", "ru", "uk"],
+            platform: "${platform}",
+            auto_paste_supported: ${autoPasteSupported},
+            model_loaded: ${modelLoaded},
           };
         }
         return null;
@@ -214,4 +223,36 @@ test("positive: shows 1-100% progress bar inside fixed 272x52 pill during finali
   const boxAfter = await pill.boundingBox();
   expect(boxAfter?.width).toBe(272);
   expect(boxAfter?.height).toBe(52);
+});
+
+test("positive and negative: Windows mode renders Windows presets, saves idle unload, and rejects Ctrl+V", async ({
+  page,
+}) => {
+  await page.addInitScript(installTauriMockScript(true, "windows", true, true));
+  await page.goto("/");
+
+  await expect(page.getByRole("button", { name: "RightCtrl" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "RightCmd" })).toHaveCount(0);
+  await expect(page.getByTestId("wayland-notice")).toHaveCount(0);
+
+  await page.getByRole("button", { name: "RightCtrl" }).click();
+  await expect(page.getByTestId("saved-badge")).toBeVisible();
+
+  await page.getByLabel("Battery Saver (Idle Model Unload)").selectOption("5");
+  await expect(page.getByTestId("saved-badge")).toBeVisible();
+
+  await page.getByLabel("Global Dictation Shortcut").fill("Ctrl+V");
+  await expect(page.getByTestId("shortcut-error")).toContainText("conflicts with auto-paste");
+});
+
+test("positive and negative: Wayland banner and idle-sleep status appear only when linux-wayland degrades paste", async ({
+  page,
+}) => {
+  await page.addInitScript(installTauriMockScript(false, "linux-wayland", false, false));
+  await page.goto("/");
+
+  await expect(page.getByTestId("wayland-notice")).toBeVisible();
+  await expect(page.getByText("TinyASR Ready (Idle Sleep · Saves Battery)")).toBeVisible();
+  // macOS accessibility banner must stay hidden on Linux
+  await expect(page.getByTestId("accessibility-warning")).toHaveCount(0);
 });

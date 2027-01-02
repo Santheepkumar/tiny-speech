@@ -3,12 +3,13 @@ pub mod audio;
 pub mod history;
 pub mod hotkey;
 pub mod paste;
+pub mod platform;
 pub mod state;
 
 use asr::{compute_finalize_progress, ensure_uncompressed_model, AsrEngine, SessionTranscript};
 use audio::{list_input_devices, start_capture, AudioCaptureHandle};
 use history::{AppSettings, AppStore, HistoryEntry};
-use hotkey::{spawn_global_hotkey_listener, validate_shortcut, ParsedShortcut};
+use hotkey::{spawn_global_hotkey_listener, validate_shortcut};
 use paste::{
     check_accessibility_permission, deliver_transcription, frontmost_app_info, log_paste_diag,
     request_accessibility_permission, FrontmostAppInfo,
@@ -17,7 +18,7 @@ use state::{DictationState, DictationStateMachine};
 
 use serde::Serialize;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -49,6 +50,9 @@ pub struct RuntimeStatus {
     pub model_error: Option<String>,
     pub accessibility_granted: bool,
     pub supported_langs: Vec<String>,
+    pub platform: String,
+    pub auto_paste_supported: bool,
+    pub model_loaded: bool,
 }
 
 pub struct AppRuntime {
@@ -57,13 +61,38 @@ pub struct AppRuntime {
     pub data_dir: PathBuf,
     pub resource_dir: PathBuf,
     pub sm: Mutex<DictationStateMachine>,
-    pub shortcut: Arc<Mutex<ParsedShortcut>>,
+    pub shortcut_mask: Arc<AtomicU64>,
     pub engine: Mutex<Option<Arc<AsrEngine>>>,
+    pub models_verified: AtomicBool,
+    pub supported_langs: Mutex<Vec<String>>,
     pub model_error: Mutex<Option<String>>,
+    pub idle_generation: AtomicU64,
     pub capture: Mutex<Option<AudioCaptureHandle>>,
     pub(crate) audio_tx: Mutex<Option<Sender<AudioMsg>>>,
     pub start_app: Mutex<Option<FrontmostAppInfo>>,
     pub pill_visible: AtomicBool,
+}
+
+/// Compute physical `(x, y)` coordinates for the bottom-center pill on any monitor/DPI.
+pub fn compute_pill_position(
+    pos_x: i32,
+    pos_y: i32,
+    width: u32,
+    height: u32,
+    scale_factor: f64,
+) -> (i32, i32) {
+    let scale = if scale_factor.is_finite() && scale_factor >= 1.0 {
+        scale_factor
+    } else {
+        1.0
+    };
+    let pill_w = (280.0 * scale).round() as i32;
+    let pill_h = (60.0 * scale).round() as i32;
+    let margin = (84.0 * scale).round() as i32;
+
+    let x = pos_x + (((width as i32) - pill_w) / 2).max(0);
+    let y = pos_y + ((height as i32) - pill_h - margin).max(0);
+    (x, y)
 }
 
 fn emit_pill_state(app: &AppHandle, state: DictationState, partial: String, error: Option<String>) {
@@ -96,58 +125,102 @@ fn emit_pill_state_progress(
     if let Some(pill) = app.get_webview_window("pill") {
         if should_show {
             position_pill_bottom_center(&pill);
-            #[cfg(target_os = "macos")]
-            set_pill_visible_macos(app, &pill, true);
-            #[cfg(not(target_os = "macos"))]
-            let _ = pill.show();
-        } else {
-            #[cfg(target_os = "macos")]
-            set_pill_visible_macos(app, &pill, false);
-            #[cfg(not(target_os = "macos"))]
-            let _ = pill.hide();
         }
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn set_pill_visible_macos(app: &AppHandle, pill: &tauri::WebviewWindow, visible: bool) {
-    if let Ok(ns_win) = pill.ns_window() {
-        let win_addr = ns_win as usize;
-        let _ = app.run_on_main_thread(move || {
-            use std::ffi::c_void;
-            extern "C" {
-                fn sel_registerName(name: *const std::ffi::c_char) -> *mut c_void;
-                fn objc_msgSend();
-            }
-            unsafe {
-                let ptr = win_addr as *mut c_void;
-                if visible {
-                    let send_0: unsafe extern "C" fn(*mut c_void, *mut c_void) =
-                        std::mem::transmute(objc_msgSend as *const c_void);
-                    send_0(ptr, sel_registerName(c"orderFrontRegardless".as_ptr()));
-                } else {
-                    let send_1: unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) =
-                        std::mem::transmute(objc_msgSend as *const c_void);
-                    send_1(ptr, sel_registerName(c"orderOut:".as_ptr()), std::ptr::null_mut());
-                }
-            }
-        });
+        platform::set_overlay_visible(app, &pill, should_show);
     }
 }
 
 fn position_pill_bottom_center(pill: &tauri::WebviewWindow) {
     if let Ok(Some(monitor)) = pill.current_monitor() {
+        let pos = monitor.position();
         let size = monitor.size();
-        let pill_w = 280i32;
-        let pill_h = 60i32;
-        let x = ((size.width as i32) - pill_w) / 2;
-        let y = (size.height as i32) - pill_h - 84;
-        let _ = pill.set_position(PhysicalPosition::new(x.max(0), y.max(0)));
+        let (x, y) = compute_pill_position(
+            pos.x,
+            pos.y,
+            size.width,
+            size.height,
+            monitor.scale_factor(),
+        );
+        let _ = pill.set_position(PhysicalPosition::new(x, y));
     }
+}
+
+fn open_settings_window(app: &AppHandle) {
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.show();
+        let _ = w.set_focus();
+        return;
+    }
+    if let Ok(w) = tauri::WebviewWindowBuilder::new(
+        app,
+        "main",
+        tauri::WebviewUrl::App("index.html".into()),
+    )
+    .title("TinySpeech")
+    .inner_size(520.0, 620.0)
+    .resizable(false)
+    .center()
+    .skip_taskbar(true)
+    .build()
+    {
+        let _ = w.show();
+        let _ = w.set_focus();
+    }
+}
+
+fn schedule_idle_model_unload(app: &AppHandle) {
+    let rt = app.state::<AppRuntime>();
+    let gen = rt.idle_generation.fetch_add(1, Ordering::SeqCst) + 1;
+    let minutes = { rt.store.lock().unwrap().settings.idle_unload_minutes };
+    if minutes == 0 {
+        return;
+    }
+
+    let app_c = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs((minutes as u64) * 60)).await;
+        let rt = app_c.state::<AppRuntime>();
+        if rt.idle_generation.load(Ordering::SeqCst) != gen {
+            return;
+        }
+        if rt.sm.lock().unwrap().state() != DictationState::Idle {
+            return;
+        }
+        let dropped = rt.engine.lock().unwrap().take().is_some();
+        if dropped {
+            log_paste_diag("[power] unloaded idle TinyASR engine to save memory/energy");
+            let _ = app_c.emit("runtime:status", ());
+        }
+    });
+}
+
+fn load_engine_from_runtime(app: &AppHandle) -> Result<Arc<AsrEngine>, String> {
+    let rt = app.state::<AppRuntime>();
+    if let Some(existing) = rt.engine.lock().unwrap().clone() {
+        return Ok(existing);
+    }
+
+    let gz_asr = rt.resource_dir.join("resources/models/en-ru-uk.tzf.gz");
+    let gz_vad = rt.resource_dir.join("resources/models/silero_vad.onnx.gz");
+    let out_asr = rt.data_dir.join("models/en-ru-uk.tzf");
+    let out_vad = rt.data_dir.join("models/silero_vad.onnx");
+
+    let asr_path = ensure_uncompressed_model(&gz_asr, &out_asr)?;
+    let vad_path = ensure_uncompressed_model(&gz_vad, &out_vad)?;
+    let engine = Arc::new(AsrEngine::load_from_paths(&asr_path, &vad_path)?);
+    let langs = engine.supported_langs();
+    *rt.supported_langs.lock().unwrap() = langs;
+    *rt.engine.lock().unwrap() = Some(Arc::clone(&engine));
+    *rt.model_error.lock().unwrap() = None;
+    rt.models_verified.store(true, Ordering::SeqCst);
+    let _ = app.emit("runtime:status", ());
+    Ok(engine)
 }
 
 fn begin_dictation(app: &AppHandle) {
     let runtime = app.state::<AppRuntime>();
+    runtime.idle_generation.fetch_add(1, Ordering::SeqCst);
+
     let (mode, mic, lang) = {
         let store = runtime.store.lock().unwrap();
         (
@@ -157,12 +230,10 @@ fn begin_dictation(app: &AppHandle) {
         )
     };
 
-    let engine = {
-        let guard = runtime.engine.lock().unwrap();
-        guard.clone()
-    };
+    let engine = { runtime.engine.lock().unwrap().clone() };
+    let models_verified = runtime.models_verified.load(Ordering::SeqCst);
 
-    let Some(engine) = engine else {
+    if engine.is_none() && !models_verified {
         emit_pill_state(
             app,
             DictationState::Idle,
@@ -170,7 +241,7 @@ fn begin_dictation(app: &AppHandle) {
             Some("TinyASR model is still loading...".to_string()),
         );
         return;
-    };
+    }
 
     let session_id = {
         let mut sm = runtime.sm.lock().unwrap();
@@ -196,6 +267,23 @@ fn begin_dictation(app: &AppHandle) {
     let app_for_worker = app.clone();
     std::thread::spawn(move || {
         let started = Instant::now();
+        let engine = match engine {
+            Some(e) => e,
+            None => match load_engine_from_runtime(&app_for_worker) {
+                Ok(e) => e,
+                Err(err) => {
+                    let rt = app_for_worker.state::<AppRuntime>();
+                    let mut sm = rt.sm.lock().unwrap();
+                    if sm.is_session_active(session_id) {
+                        sm.finish_transcribing_session(session_id);
+                        drop(sm);
+                        emit_pill_state(&app_for_worker, DictationState::Idle, String::new(), Some(err));
+                    }
+                    return;
+                }
+            },
+        };
+
         let mut session = match engine.new_session(&lang) {
             Ok(s) => s,
             Err(e) => {
@@ -267,8 +355,13 @@ fn begin_dictation(app: &AppHandle) {
             }
         }
 
-        // Check cancellation before expensive final full-context re-decode
-        if !app_for_worker.state::<AppRuntime>().sm.lock().unwrap().is_session_active(session_id) {
+        if !app_for_worker
+            .state::<AppRuntime>()
+            .sm
+            .lock()
+            .unwrap()
+            .is_session_active(session_id)
+        {
             return;
         }
 
@@ -281,7 +374,6 @@ fn begin_dictation(app: &AppHandle) {
             Some(92),
         );
 
-        // Finalize with full-context re-decode
         transcript.apply(session.finish());
         let final_text = transcript.final_text();
         let duration_ms = started.elapsed().as_millis() as u64;
@@ -359,6 +451,7 @@ fn begin_dictation(app: &AppHandle) {
                     drop(sm);
                     emit_pill_state(&app_for_worker, DictationState::Idle, String::new(), Some(err));
                 }
+                schedule_idle_model_unload(&app_for_worker);
                 return;
             }
         }
@@ -369,17 +462,23 @@ fn begin_dictation(app: &AppHandle) {
             drop(sm);
             emit_pill_state(&app_for_worker, DictationState::Idle, String::new(), None);
         }
+        schedule_idle_model_unload(&app_for_worker);
     });
 
     let app_for_audio = app.clone();
     let mut last_rms_emit = Instant::now();
-    let mic_opt = if mic == "default" { None } else { Some(mic.as_str()) };
+    let mic_opt = if mic == "default" {
+        None
+    } else {
+        Some(mic.as_str())
+    };
     match start_capture(mic_opt, move |samples, rms| {
         pending_audio.fetch_add(1, Ordering::SeqCst);
         if tx.send(AudioMsg::Samples(samples.to_vec())).is_err() {
             pending_audio.fetch_sub(1, Ordering::SeqCst);
         }
-        if last_rms_emit.elapsed().as_millis() >= 33 {
+        // Throttle RMS UI emissions to ~20 Hz (50ms) to minimize WebKit IPC wakeups
+        if last_rms_emit.elapsed().as_millis() >= 50 {
             last_rms_emit = Instant::now();
             let _ = app_for_audio.emit("audio:level", AudioLevelPayload { rms });
         }
@@ -390,8 +489,10 @@ fn begin_dictation(app: &AppHandle) {
         }
         Err(err) => {
             *runtime.audio_tx.lock().unwrap() = None;
-            runtime.sm.lock().unwrap().finish_transcribing();
+            let _ = runtime.start_app.lock().unwrap().take();
+            runtime.sm.lock().unwrap().finish_transcribing_session(session_id);
             emit_pill_state(app, DictationState::Idle, String::new(), Some(err));
+            schedule_idle_model_unload(app);
         }
     }
 }
@@ -399,7 +500,6 @@ fn begin_dictation(app: &AppHandle) {
 fn finish_dictation(app: &AppHandle) {
     let runtime = app.state::<AppRuntime>();
     runtime.sm.lock().unwrap().request_stop();
-    // Drop cpal::Stream asynchronously so the main thread / pill UI never freezes
     let old_capture = runtime.capture.lock().unwrap().take();
     if let Some(handle) = old_capture {
         std::thread::spawn(move || drop(handle));
@@ -425,6 +525,7 @@ fn cancel_dictation(app: tauri::AppHandle) {
     }
     let _ = rt.start_app.lock().unwrap().take();
     emit_pill_state(&app, DictationState::Idle, String::new(), None);
+    schedule_idle_model_unload(&app);
 }
 
 #[tauri::command]
@@ -434,15 +535,25 @@ fn get_settings(state: tauri::State<'_, AppRuntime>) -> AppSettings {
 
 #[tauri::command]
 fn update_settings(
+    app: tauri::AppHandle,
     state: tauri::State<'_, AppRuntime>,
     settings: AppSettings,
 ) -> Result<AppSettings, String> {
     let parsed = validate_shortcut(&settings.shortcut)?;
-    *state.shortcut.lock().unwrap() = parsed;
+    state
+        .shortcut_mask
+        .store(parsed.to_mask().to_u64(), Ordering::SeqCst);
 
-    let mut store = state.store.lock().unwrap();
-    store.settings = settings.clone();
-    store.save_to_path(&state.store_path)?;
+    {
+        let mut store = state.store.lock().unwrap();
+        store.settings = settings.clone();
+        store.save_to_path(&state.store_path)?;
+    }
+
+    if settings.idle_unload_minutes > 0 && state.sm.lock().unwrap().state() == DictationState::Idle
+    {
+        schedule_idle_model_unload(&app);
+    }
     Ok(settings)
 }
 
@@ -467,32 +578,28 @@ fn clear_history(state: tauri::State<'_, AppRuntime>) -> Result<(), String> {
 fn get_runtime_status(state: tauri::State<'_, AppRuntime>) -> RuntimeStatus {
     let engine_guard = state.engine.lock().unwrap();
     let err_guard = state.model_error.lock().unwrap();
-    let supported_langs = engine_guard
-        .as_ref()
-        .map(|e| e.supported_langs())
-        .unwrap_or_default();
+    let ds = platform::current_display_server();
+    let model_loaded = engine_guard.is_some();
+    let models_verified = state.models_verified.load(Ordering::SeqCst);
+    let supported_langs = if let Some(e) = engine_guard.as_ref() {
+        e.supported_langs()
+    } else {
+        state.supported_langs.lock().unwrap().clone()
+    };
     RuntimeStatus {
-        model_ready: engine_guard.is_some(),
+        model_ready: model_loaded || models_verified,
         model_error: err_guard.clone(),
         accessibility_granted: check_accessibility_permission(),
         supported_langs,
+        platform: ds.as_str().to_string(),
+        auto_paste_supported: ds.auto_paste_supported(),
+        model_loaded,
     }
 }
 
 #[tauri::command]
 fn request_accessibility(app: tauri::AppHandle) -> bool {
-    let (tx, rx) = std::sync::mpsc::channel::<bool>();
-    let _ = app.run_on_main_thread(move || {
-        let _ = tx.send(request_accessibility_permission());
-    });
-    let trusted = rx.recv().unwrap_or(false);
-    #[cfg(target_os = "macos")]
-    if !trusted {
-        let _ = std::process::Command::new("open")
-            .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
-            .spawn();
-    }
-    trusted
+    request_accessibility_permission(&app)
 }
 
 #[tauri::command]
@@ -508,34 +615,22 @@ fn stop_dictation(app: tauri::AppHandle) {
 
 fn load_bundled_models_in_background(app: AppHandle) {
     std::thread::spawn(move || {
-        let rt = app.state::<AppRuntime>();
-        let gz_asr = rt.resource_dir.join("resources/models/en-ru-uk.tzf.gz");
-        let gz_vad = rt.resource_dir.join("resources/models/silero_vad.onnx.gz");
-        let out_asr = rt.data_dir.join("models/en-ru-uk.tzf");
-        let out_vad = rt.data_dir.join("models/silero_vad.onnx");
-
-        let res = (|| -> Result<AsrEngine, String> {
-            let asr_path = ensure_uncompressed_model(&gz_asr, &out_asr)?;
-            let vad_path = ensure_uncompressed_model(&gz_vad, &out_vad)?;
-            AsrEngine::load_from_paths(&asr_path, &vad_path)
-        })();
-
-        match res {
-            Ok(engine) => {
-                *rt.engine.lock().unwrap() = Some(Arc::new(engine));
-                *rt.model_error.lock().unwrap() = None;
+        match load_engine_from_runtime(&app) {
+            Ok(_) => {
+                schedule_idle_model_unload(&app);
             }
             Err(e) => {
+                let rt = app.state::<AppRuntime>();
                 *rt.model_error.lock().unwrap() = Some(e);
+                let _ = app.emit("runtime:status", ());
             }
         }
-        let _ = app.emit("runtime:status", ());
     });
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .setup(|app| {
             #[cfg(target_os = "macos")]
             let _ = app.set_activation_policy(tauri::ActivationPolicy::Accessory);
@@ -546,7 +641,7 @@ pub fn run() {
             let store = AppStore::load_from_path(&store_path);
             let parsed_shortcut = validate_shortcut(&store.settings.shortcut)
                 .unwrap_or_else(|_| validate_shortcut("Option+Space").unwrap());
-            let shortcut_arc = Arc::new(Mutex::new(parsed_shortcut));
+            let shortcut_mask = Arc::new(AtomicU64::new(parsed_shortcut.to_mask().to_u64()));
 
             app.manage(AppRuntime {
                 store: Mutex::new(store),
@@ -554,9 +649,12 @@ pub fn run() {
                 data_dir,
                 resource_dir,
                 sm: Mutex::new(DictationStateMachine::new()),
-                shortcut: Arc::clone(&shortcut_arc),
+                shortcut_mask: Arc::clone(&shortcut_mask),
                 engine: Mutex::new(None),
+                models_verified: AtomicBool::new(false),
+                supported_langs: Mutex::new(vec!["en".to_string()]),
                 model_error: Mutex::new(None),
+                idle_generation: AtomicU64::new(0),
                 capture: Mutex::new(None),
                 audio_tx: Mutex::new(None),
                 start_app: Mutex::new(None),
@@ -572,12 +670,7 @@ pub fn run() {
                 .menu(&menu)
                 .tooltip("TinySpeech — Offline Dictation")
                 .on_menu_event(|app, event| match event.id.as_ref() {
-                    "open" => {
-                        if let Some(w) = app.get_webview_window("main") {
-                            let _ = w.show();
-                            let _ = w.set_focus();
-                        }
-                    }
+                    "open" => open_settings_window(app),
                     "quit" => app.exit(0),
                     _ => {}
                 })
@@ -588,30 +681,39 @@ pub fn run() {
                         ..
                     } = event
                     {
-                        let app = tray.app_handle();
-                        if let Some(w) = app.get_webview_window("main") {
-                            let _ = w.show();
-                            let _ = w.set_focus();
-                        }
+                        open_settings_window(tray.app_handle());
                     }
                 });
 
-            if let Ok(tray_img) = tauri::image::Image::from_bytes(include_bytes!("../icons/tray-template.png")) {
-                tray_builder = tray_builder.icon_templated(tray_img);
-            } else if let Some(icon) = app.default_window_icon() {
-                tray_builder = tray_builder.icon(icon.clone());
+            #[cfg(target_os = "macos")]
+            {
+                if let Ok(tray_img) =
+                    tauri::image::Image::from_bytes(include_bytes!("../icons/tray-template.png"))
+                {
+                    tray_builder = tray_builder.icon_templated(tray_img);
+                } else if let Some(icon) = app.default_window_icon() {
+                    tray_builder = tray_builder.icon(icon.clone());
+                }
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                if let Ok(tray_img) =
+                    tauri::image::Image::from_bytes(include_bytes!("../icons/32x32.png"))
+                {
+                    tray_builder = tray_builder.icon(tray_img);
+                } else if let Some(icon) = app.default_window_icon() {
+                    tray_builder = tray_builder.icon(icon.clone());
+                }
             }
             tray_builder.build(app)?;
 
-            // Load TinyASR models asynchronously at startup
             load_bundled_models_in_background(app.handle().clone());
 
-            // Global hotkey listener (Push-to-Talk + Toggle)
             let app_down = app.handle().clone();
             let app_up = app.handle().clone();
             spawn_global_hotkey_listener(
                 app.handle(),
-                shortcut_arc,
+                shortcut_mask,
                 move || begin_dictation(&app_down),
                 move |held_long| {
                     let rt = app_up.state::<AppRuntime>();
@@ -623,64 +725,19 @@ pub fn run() {
                 },
             );
 
-            // Show Settings window on launch if Accessibility permission isn't granted yet
+            // Only keep Settings window open at launch if macOS Accessibility needs granting;
+            // otherwise destroy it so no idle WebKit WebContent process drains battery.
             if !check_accessibility_permission() {
-                if let Some(w) = app.get_webview_window("main") {
-                    let _ = w.show();
-                    let _ = w.set_focus();
-                }
+                open_settings_window(app.handle());
+            } else if let Some(w) = app.get_webview_window("main") {
+                let _ = w.close();
             }
 
-            #[cfg(target_os = "macos")]
             if let Some(pill) = app.get_webview_window("pill") {
-                if let Ok(ns_win) = pill.ns_window() {
-                    extern "C" {
-                        fn sel_registerName(name: *const std::ffi::c_char) -> *mut std::ffi::c_void;
-                        fn objc_msgSend();
-                    }
-                    unsafe {
-                        let send_u64: unsafe extern "C" fn(
-                            *mut std::ffi::c_void,
-                            *mut std::ffi::c_void,
-                            u64,
-                        ) = std::mem::transmute(objc_msgSend as *const std::ffi::c_void);
-                        // NSWindowCollectionBehaviorCanJoinAllSpaces (1) | FullScreenAuxiliary (256)
-                        send_u64(
-                            ns_win,
-                            sel_registerName(c"setCollectionBehavior:".as_ptr()),
-                            257,
-                        );
-                        // Floating panel level (above normal windows) without hiding on deactivate
-                        let send_i64: unsafe extern "C" fn(
-                            *mut std::ffi::c_void,
-                            *mut std::ffi::c_void,
-                            i64,
-                        ) = std::mem::transmute(objc_msgSend as *const std::ffi::c_void);
-                        send_i64(ns_win, sel_registerName(c"setLevel:".as_ptr()), 25);
-                        let send_bool: unsafe extern "C" fn(
-                            *mut std::ffi::c_void,
-                            *mut std::ffi::c_void,
-                            bool,
-                        ) = std::mem::transmute(objc_msgSend as *const std::ffi::c_void);
-                        send_bool(
-                            ns_win,
-                            sel_registerName(c"setHidesOnDeactivate:".as_ptr()),
-                            false,
-                        );
-                    }
-                }
+                platform::configure_overlay_window(&pill);
             }
 
             Ok(())
-        })
-        .on_window_event(|window, event| {
-            // Keep app alive in tray when Settings window is closed
-            if window.label() == "main" {
-                if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                    api.prevent_close();
-                    let _ = window.hide();
-                }
-            }
         })
         .invoke_handler(tauri::generate_handler![
             get_settings,
@@ -693,6 +750,58 @@ pub fn run() {
             stop_dictation,
             cancel_dictation
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running TinySpeech");
+        .build(tauri::generate_context!())
+        .expect("error while building TinySpeech");
+
+    app.run(|_app, event| {
+        if let tauri::RunEvent::ExitRequested { api, code, .. } = event {
+            if code.is_none() {
+                api.prevent_exit();
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn positive_and_negative_compute_pill_position() {
+        // Primary 1920x1080 @ 1.0x
+        let (x1, y1) = compute_pill_position(0, 0, 1920, 1080, 1.0);
+        assert_eq!(x1, (1920 - 280) / 2);
+        assert_eq!(y1, 1080 - 60 - 84);
+
+        // Secondary offset monitor 2560x1440 @ 2.0x Retina
+        let (x2, y2) = compute_pill_position(1920, -200, 2560, 1440, 2.0);
+        assert_eq!(x2, 1920 + (2560 - 560) / 2);
+        assert_eq!(y2, -200 + (1440 - 120 - 168));
+
+        // Negative / degenerate dimensions clamp cleanly to monitor origin
+        let (x3, y3) = compute_pill_position(100, 50, 0, 0, -2.0);
+        assert_eq!(x3, 100);
+        assert_eq!(y3, 50);
+    }
+
+    #[test]
+    fn positive_background_only_manifest_contract() {
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let plist = std::fs::read_to_string(manifest_dir.join("Info.plist")).unwrap();
+        assert!(plist.contains("<key>LSUIElement</key>"));
+        assert!(plist.contains("<true/>"));
+
+        let conf_str = std::fs::read_to_string(manifest_dir.join("tauri.conf.json")).unwrap();
+        let conf: serde_json::Value = serde_json::from_str(&conf_str).unwrap();
+        let windows = conf["app"]["windows"].as_array().unwrap();
+        assert!(windows.len() >= 2);
+        for w in windows {
+            assert_eq!(
+                w["skipTaskbar"],
+                serde_json::Value::Bool(true),
+                "window {} must set skipTaskbar: true",
+                w["label"]
+            );
+        }
+    }
 }

@@ -17,13 +17,27 @@ tauri = { version = "2", features = ["tray-icon", "macos-private-api", "image-pn
 tinyasr = { git = "https://github.com/dkaraush/tinyasr" }
 cpal = "0.15"
 ringbuf = "0.4"
-rdev = "0.5"
 arboard = "3.4"
-enigo = "0.2"
 flate2 = "1.0"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
+    "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rdev = "0.5"
+enigo = "0.2"
+x11rb = "0.13"
 
 [dev-dependencies]
 hound = "3.5"

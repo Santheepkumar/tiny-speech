@@ -1,6 +1,7 @@
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::AtomicU64;
+use std::sync::Arc;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ModifierSide {
     Any,
     Left,
@@ -15,13 +16,316 @@ pub struct ParsedShortcut {
     pub shift: Option<ModifierSide>,
     pub fn_key: bool,
     /// When `None`, the shortcut is triggered by holding/pressing the standalone modifier itself
-    /// (e.g., `RightCmd`, `RightOption`, `Fn`).
+    /// (e.g., `RightCmd`, `RightOption`, `RightCtrl`, `Fn`).
     pub key_name: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum TriggerKey {
+    None = 0,
+    Space = 1,
+    A = 2,
+    B = 3,
+    C = 4,
+    D = 5,
+    E = 6,
+    F = 7,
+    G = 8,
+    H = 9,
+    I = 10,
+    J = 11,
+    K = 12,
+    L = 13,
+    M = 14,
+    N = 15,
+    O = 16,
+    P = 17,
+    Q = 18,
+    R = 19,
+    S = 20,
+    T = 21,
+    U = 22,
+    V = 23,
+    W = 24,
+    X = 25,
+    Y = 26,
+    Z = 27,
+    F1 = 28,
+    F2 = 29,
+    F3 = 30,
+    F4 = 31,
+    F5 = 32,
+    F6 = 33,
+    F7 = 34,
+    F8 = 35,
+    F9 = 36,
+    F10 = 37,
+    F11 = 38,
+    F12 = 39,
+}
+
+impl TriggerKey {
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "space" => Some(Self::Space),
+            "a" => Some(Self::A),
+            "b" => Some(Self::B),
+            "c" => Some(Self::C),
+            "d" => Some(Self::D),
+            "e" => Some(Self::E),
+            "f" => Some(Self::F),
+            "g" => Some(Self::G),
+            "h" => Some(Self::H),
+            "i" => Some(Self::I),
+            "j" => Some(Self::J),
+            "k" => Some(Self::K),
+            "l" => Some(Self::L),
+            "m" => Some(Self::M),
+            "n" => Some(Self::N),
+            "o" => Some(Self::O),
+            "p" => Some(Self::P),
+            "q" => Some(Self::Q),
+            "r" => Some(Self::R),
+            "s" => Some(Self::S),
+            "t" => Some(Self::T),
+            "u" => Some(Self::U),
+            "v" => Some(Self::V),
+            "w" => Some(Self::W),
+            "x" => Some(Self::X),
+            "y" => Some(Self::Y),
+            "z" => Some(Self::Z),
+            "f1" => Some(Self::F1),
+            "f2" => Some(Self::F2),
+            "f3" => Some(Self::F3),
+            "f4" => Some(Self::F4),
+            "f5" => Some(Self::F5),
+            "f6" => Some(Self::F6),
+            "f7" => Some(Self::F7),
+            "f8" => Some(Self::F8),
+            "f9" => Some(Self::F9),
+            "f10" => Some(Self::F10),
+            "f11" => Some(Self::F11),
+            "f12" => Some(Self::F12),
+            _ => None,
+        }
+    }
+
+    pub fn from_u8(val: u8) -> Self {
+        match val {
+            1 => Self::Space,
+            2 => Self::A,
+            3 => Self::B,
+            4 => Self::C,
+            5 => Self::D,
+            6 => Self::E,
+            7 => Self::F,
+            8 => Self::G,
+            9 => Self::H,
+            10 => Self::I,
+            11 => Self::J,
+            12 => Self::K,
+            13 => Self::L,
+            14 => Self::M,
+            15 => Self::N,
+            16 => Self::O,
+            17 => Self::P,
+            18 => Self::Q,
+            19 => Self::R,
+            20 => Self::S,
+            21 => Self::T,
+            22 => Self::U,
+            23 => Self::V,
+            24 => Self::W,
+            25 => Self::X,
+            26 => Self::Y,
+            27 => Self::Z,
+            28 => Self::F1,
+            29 => Self::F2,
+            30 => Self::F3,
+            31 => Self::F4,
+            32 => Self::F5,
+            33 => Self::F6,
+            34 => Self::F7,
+            35 => Self::F8,
+            36 => Self::F9,
+            37 => Self::F10,
+            38 => Self::F11,
+            39 => Self::F12,
+            _ => Self::None,
+        }
+    }
+
+    pub fn as_name(self) -> Option<&'static str> {
+        match self {
+            Self::None => None,
+            Self::Space => Some("space"),
+            Self::A => Some("a"),
+            Self::B => Some("b"),
+            Self::C => Some("c"),
+            Self::D => Some("d"),
+            Self::E => Some("e"),
+            Self::F => Some("f"),
+            Self::G => Some("g"),
+            Self::H => Some("h"),
+            Self::I => Some("i"),
+            Self::J => Some("j"),
+            Self::K => Some("k"),
+            Self::L => Some("l"),
+            Self::M => Some("m"),
+            Self::N => Some("n"),
+            Self::O => Some("o"),
+            Self::P => Some("p"),
+            Self::Q => Some("q"),
+            Self::R => Some("r"),
+            Self::S => Some("s"),
+            Self::T => Some("t"),
+            Self::U => Some("u"),
+            Self::V => Some("v"),
+            Self::W => Some("w"),
+            Self::X => Some("x"),
+            Self::Y => Some("y"),
+            Self::Z => Some("z"),
+            Self::F1 => Some("f1"),
+            Self::F2 => Some("f2"),
+            Self::F3 => Some("f3"),
+            Self::F4 => Some("f4"),
+            Self::F5 => Some("f5"),
+            Self::F6 => Some("f6"),
+            Self::F7 => Some("f7"),
+            Self::F8 => Some("f8"),
+            Self::F9 => Some("f9"),
+            Self::F10 => Some("f10"),
+            Self::F11 => Some("f11"),
+            Self::F12 => Some("f12"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u64)]
+pub enum ModReq {
+    None = 0,
+    Any = 1,
+    Left = 2,
+    Right = 3,
+}
+
+impl ModReq {
+    fn from_opt(opt: Option<ModifierSide>) -> Self {
+        match opt {
+            None => Self::None,
+            Some(ModifierSide::Any) => Self::Any,
+            Some(ModifierSide::Left) => Self::Left,
+            Some(ModifierSide::Right) => Self::Right,
+        }
+    }
+
+    fn from_bits(bits: u64) -> Self {
+        match bits & 0b11 {
+            1 => Self::Any,
+            2 => Self::Left,
+            3 => Self::Right,
+            _ => Self::None,
+        }
+    }
+
+    pub fn matches(self, left_down: bool, right_down: bool) -> bool {
+        match self {
+            Self::None => true,
+            Self::Any => left_down || right_down,
+            Self::Left => left_down,
+            Self::Right => right_down,
+        }
+    }
+}
+
+/// Lock-free, zero-allocation packed shortcut representation read by global OS hooks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShortcutMask(u64);
+
+impl ShortcutMask {
+    pub const EMPTY: Self = Self(0);
+
+    pub fn from_u64(raw: u64) -> Self {
+        Self(raw)
+    }
+
+    pub fn to_u64(self) -> u64 {
+        self.0
+    }
+
+    pub fn is_valid(self) -> bool {
+        self.0 != 0
+    }
+
+    pub fn trigger_key(self) -> TriggerKey {
+        TriggerKey::from_u8((self.0 & 0xFF) as u8)
+    }
+
+    pub fn alt(self) -> ModReq {
+        ModReq::from_bits(self.0 >> 8)
+    }
+
+    pub fn ctrl(self) -> ModReq {
+        ModReq::from_bits(self.0 >> 10)
+    }
+
+    pub fn meta(self) -> ModReq {
+        ModReq::from_bits(self.0 >> 12)
+    }
+
+    pub fn shift(self) -> ModReq {
+        ModReq::from_bits(self.0 >> 14)
+    }
+
+    pub fn fn_key(self) -> bool {
+        ((self.0 >> 16) & 1) != 0
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn matches_modifiers(
+        self,
+        left_alt: bool,
+        right_alt: bool,
+        left_ctrl: bool,
+        right_ctrl: bool,
+        left_meta: bool,
+        right_meta: bool,
+        left_shift: bool,
+        right_shift: bool,
+        fn_down: bool,
+    ) -> bool {
+        if !self.is_valid() {
+            return false;
+        }
+        self.alt().matches(left_alt, right_alt)
+            && self.ctrl().matches(left_ctrl, right_ctrl)
+            && self.meta().matches(left_meta, right_meta)
+            && self.shift().matches(left_shift, right_shift)
+            && (!self.fn_key() || fn_down)
+    }
+}
+
+impl ParsedShortcut {
+    pub fn to_mask(&self) -> ShortcutMask {
+        let key = self
+            .key_name
+            .as_deref()
+            .and_then(TriggerKey::from_name)
+            .unwrap_or(TriggerKey::None) as u64;
+        let alt = (ModReq::from_opt(self.alt) as u64) << 8;
+        let ctrl = (ModReq::from_opt(self.ctrl) as u64) << 10;
+        let meta = (ModReq::from_opt(self.meta) as u64) << 12;
+        let shift = (ModReq::from_opt(self.shift) as u64) << 14;
+        let fn_bit = if self.fn_key { 1u64 << 16 } else { 0 };
+        ShortcutMask(key | alt | ctrl | meta | shift | fn_bit)
+    }
+}
+
 /// Parse and validate a shortcut string such as:
-/// - Combos: "Option+Space", "RightOption+Space", "Ctrl+Shift+K"
-/// - Standalone side-specific modifiers: "RightCmd", "RightOption", "LeftOption", "RightCtrl", "Fn"
+/// - Combos: "Option+Space", "Alt+Space", "RightOption+Space", "Ctrl+Shift+K"
+/// - Standalone side-specific modifiers: "RightCmd", "RightOption", "RightCtrl", "Fn"
 /// - Standalone function keys: "F5", "F8"
 /// Rejects bare typing keys ("Space", "a") and paste shortcuts ("Cmd+V", "Ctrl+V").
 pub fn validate_shortcut(input: &str) -> Result<ParsedShortcut, String> {
@@ -60,13 +364,12 @@ pub fn validate_shortcut(input: &str) -> Result<ParsedShortcut, String> {
             "ctrl" | "control" => parsed.ctrl = Some(ModifierSide::Any),
             "leftctrl" | "leftcontrol" | "lctrl" => parsed.ctrl = Some(ModifierSide::Left),
             "rightctrl" | "rightcontrol" | "rctrl" => parsed.ctrl = Some(ModifierSide::Right),
-            "cmd" | "command" | "meta" | "super" => parsed.meta = Some(ModifierSide::Any),
-            "leftcmd" | "leftcommand" | "leftmeta" | "lcmd" => {
+            "cmd" | "command" | "meta" | "super" | "win" => parsed.meta = Some(ModifierSide::Any),
+            "leftcmd" | "leftcommand" | "leftmeta" | "lcmd" | "leftwin" | "lwin" | "leftsuper" => {
                 parsed.meta = Some(ModifierSide::Left)
             }
-            "rightcmd" | "rightcommand" | "rightmeta" | "rcmd" => {
-                parsed.meta = Some(ModifierSide::Right)
-            }
+            "rightcmd" | "rightcommand" | "rightmeta" | "rcmd" | "rightwin" | "rwin"
+            | "rightsuper" => parsed.meta = Some(ModifierSide::Right),
             "shift" => parsed.shift = Some(ModifierSide::Any),
             "leftshift" | "lshift" => parsed.shift = Some(ModifierSide::Left),
             "rightshift" | "rshift" => parsed.shift = Some(ModifierSide::Right),
@@ -75,7 +378,7 @@ pub fn validate_shortcut(input: &str) -> Result<ParsedShortcut, String> {
                 if trigger_key.is_some() {
                     return Err("Shortcut can only have one non-modifier trigger key".to_string());
                 }
-                if !is_supported_key(other) {
+                if TriggerKey::from_name(other).is_none() {
                     return Err(format!("Unsupported key name: '{other}'"));
                 }
                 trigger_key = Some(other.to_string());
@@ -134,481 +437,13 @@ pub fn validate_shortcut(input: &str) -> Result<ParsedShortcut, String> {
     Ok(parsed)
 }
 
-fn is_supported_key(name: &str) -> bool {
-    matches!(
-        name,
-        "space"
-            | "a"
-            | "b"
-            | "c"
-            | "d"
-            | "e"
-            | "f"
-            | "g"
-            | "h"
-            | "i"
-            | "j"
-            | "k"
-            | "l"
-            | "m"
-            | "n"
-            | "o"
-            | "p"
-            | "q"
-            | "r"
-            | "s"
-            | "t"
-            | "u"
-            | "v"
-            | "w"
-            | "x"
-            | "y"
-            | "z"
-            | "f1"
-            | "f2"
-            | "f3"
-            | "f4"
-            | "f5"
-            | "f6"
-            | "f7"
-            | "f8"
-            | "f9"
-            | "f10"
-            | "f11"
-            | "f12"
-    )
-}
-
-#[cfg(target_os = "macos")]
-fn macos_keycode(name: &str) -> Option<i64> {
-    match name {
-        "a" => Some(0),
-        "s" => Some(1),
-        "d" => Some(2),
-        "f" => Some(3),
-        "h" => Some(4),
-        "g" => Some(5),
-        "z" => Some(6),
-        "x" => Some(7),
-        "c" => Some(8),
-        "v" => Some(9),
-        "b" => Some(11),
-        "q" => Some(12),
-        "w" => Some(13),
-        "e" => Some(14),
-        "r" => Some(15),
-        "y" => Some(16),
-        "t" => Some(17),
-        "o" => Some(31),
-        "u" => Some(32),
-        "i" => Some(34),
-        "p" => Some(35),
-        "l" => Some(37),
-        "j" => Some(38),
-        "k" => Some(40),
-        "n" => Some(45),
-        "m" => Some(46),
-        "space" => Some(49),
-        "f1" => Some(122),
-        "f2" => Some(120),
-        "f3" => Some(99),
-        "f4" => Some(118),
-        "f5" => Some(96),
-        "f6" => Some(97),
-        "f7" => Some(98),
-        "f8" => Some(100),
-        "f9" => Some(101),
-        "f10" => Some(109),
-        "f11" => Some(103),
-        "f12" => Some(111),
-        _ => None,
-    }
-}
-
-#[cfg(target_os = "macos")]
 pub fn spawn_global_hotkey_listener(
     app: &tauri::AppHandle,
-    shortcut: Arc<Mutex<ParsedShortcut>>,
+    shortcut_mask: Arc<AtomicU64>,
     on_down: impl Fn() + Send + Sync + 'static,
     on_up: impl Fn(bool) + Send + Sync + 'static,
 ) {
-    use std::collections::HashSet;
-    use std::ffi::c_void;
-    use std::time::Instant;
-
-    #[repr(C)]
-    struct TapContext {
-        shortcut: Arc<Mutex<ParsedShortcut>>,
-        on_down: Arc<dyn Fn() + Send + Sync>,
-        on_up: Arc<dyn Fn(bool) + Send + Sync>,
-        combo_active: bool,
-        down_at: Option<Instant>,
-        held_mod_codes: HashSet<i64>,
-    }
-
-    #[link(name = "CoreGraphics", kind = "framework")]
-    extern "C" {
-        fn CGEventTapCreate(
-            tap: u32,
-            place: u32,
-            options: u32,
-            events_of_interest: u64,
-            callback: extern "C" fn(*mut c_void, u32, *mut c_void, *mut c_void) -> *mut c_void,
-            user_info: *mut c_void,
-        ) -> *mut c_void;
-        fn CGEventTapEnable(tap: *mut c_void, enable: bool);
-        fn CGEventGetFlags(event: *mut c_void) -> u64;
-        fn CGEventGetIntegerValueField(event: *mut c_void, field: u32) -> i64;
-    }
-
-    #[link(name = "CoreFoundation", kind = "framework")]
-    extern "C" {
-        fn CFMachPortCreateRunLoopSource(
-            allocator: *const c_void,
-            port: *mut c_void,
-            order: isize,
-        ) -> *mut c_void;
-        fn CFRunLoopGetMain() -> *mut c_void;
-        fn CFRunLoopAddSource(rl: *mut c_void, source: *mut c_void, mode: *const c_void);
-        static kCFRunLoopCommonModes: *const c_void;
-    }
-
-    const K_CG_SESSION_EVENT_TAP: u32 = 1;
-    const K_CG_HEAD_INSERT_EVENT_TAP: u32 = 0;
-    const K_CG_EVENT_TAP_OPTION_LISTEN_ONLY: u32 = 1;
-    const K_CG_EVENT_KEY_DOWN: u32 = 10;
-    const K_CG_EVENT_KEY_UP: u32 = 11;
-    const K_CG_EVENT_FLAGS_CHANGED: u32 = 12;
-    const K_CG_EVENT_TAP_DISABLED_BY_TIMEOUT: u32 = 0xFFFFFFFE;
-    const K_CG_KEYBOARD_EVENT_KEYCODE: u32 = 9;
-    const K_CG_KEYBOARD_EVENT_AUTOREPEAT: u32 = 8;
-
-    const MASK_SHIFT: u64 = 0x0002_0000;
-    const MASK_CTRL: u64 = 0x0004_0000;
-    const MASK_ALT: u64 = 0x0008_0000;
-    const MASK_CMD: u64 = 0x0010_0000;
-    const MASK_FN: u64 = 0x0080_0000;
-
-    // macOS modifier keycodes
-    const KC_LCMD: i64 = 55;
-    const KC_RCMD: i64 = 54;
-    const KC_LSHIFT: i64 = 56;
-    const KC_RSHIFT: i64 = 60;
-    const KC_LOPT: i64 = 58;
-    const KC_ROPT: i64 = 61;
-    const KC_LCTRL: i64 = 59;
-    const KC_RCTRL: i64 = 62;
-    const KC_FN: i64 = 63;
-
-    fn update_mod_codes(held: &mut HashSet<i64>, code: i64, flags: u64) {
-        let down = match code {
-            KC_LCMD | KC_RCMD => (flags & MASK_CMD) != 0,
-            KC_LOPT | KC_ROPT => (flags & MASK_ALT) != 0,
-            KC_LCTRL | KC_RCTRL => (flags & MASK_CTRL) != 0,
-            KC_LSHIFT | KC_RSHIFT => (flags & MASK_SHIFT) != 0,
-            KC_FN => (flags & MASK_FN) != 0,
-            _ => return,
-        };
-        if down {
-            held.insert(code);
-        } else {
-            held.remove(&code);
-            // If all modifiers of a kind were released, clear both sides
-            if (flags & MASK_CMD) == 0 {
-                held.remove(&KC_LCMD);
-                held.remove(&KC_RCMD);
-            }
-            if (flags & MASK_ALT) == 0 {
-                held.remove(&KC_LOPT);
-                held.remove(&KC_ROPT);
-            }
-            if (flags & MASK_CTRL) == 0 {
-                held.remove(&KC_LCTRL);
-                held.remove(&KC_RCTRL);
-            }
-            if (flags & MASK_SHIFT) == 0 {
-                held.remove(&KC_LSHIFT);
-                held.remove(&KC_RSHIFT);
-            }
-            if (flags & MASK_FN) == 0 {
-                held.remove(&KC_FN);
-            }
-        }
-    }
-
-    fn mod_matches(
-        req: &Option<ModifierSide>,
-        flags: u64,
-        mask: u64,
-        held: &HashSet<i64>,
-        left_kc: i64,
-        right_kc: i64,
-    ) -> bool {
-        match req {
-            None => true,
-            Some(ModifierSide::Any) => (flags & mask) != 0,
-            Some(ModifierSide::Left) => (flags & mask) != 0 && held.contains(&left_kc),
-            Some(ModifierSide::Right) => (flags & mask) != 0 && held.contains(&right_kc),
-        }
-    }
-
-    fn all_mods_ok(target: &ParsedShortcut, flags: u64, held: &HashSet<i64>) -> bool {
-        mod_matches(&target.alt, flags, MASK_ALT, held, KC_LOPT, KC_ROPT)
-            && mod_matches(&target.ctrl, flags, MASK_CTRL, held, KC_LCTRL, KC_RCTRL)
-            && mod_matches(&target.meta, flags, MASK_CMD, held, KC_LCMD, KC_RCMD)
-            && mod_matches(&target.shift, flags, MASK_SHIFT, held, KC_LSHIFT, KC_RSHIFT)
-            && (!target.fn_key || (flags & MASK_FN) != 0)
-    }
-
-    extern "C" fn tap_callback(
-        proxy: *mut c_void,
-        event_type: u32,
-        event: *mut c_void,
-        user_info: *mut c_void,
-    ) -> *mut c_void {
-        if event_type == K_CG_EVENT_TAP_DISABLED_BY_TIMEOUT {
-            unsafe { CGEventTapEnable(proxy, true) };
-            return event;
-        }
-        if user_info.is_null() || event.is_null() {
-            return event;
-        }
-        let ctx = unsafe { &mut *(user_info as *mut TapContext) };
-        let Ok(target) = ctx.shortcut.lock().map(|g| g.clone()) else {
-            return event;
-        };
-
-        let flags = unsafe { CGEventGetFlags(event) };
-        let code = unsafe { CGEventGetIntegerValueField(event, K_CG_KEYBOARD_EVENT_KEYCODE) };
-
-        if event_type == K_CG_EVENT_FLAGS_CHANGED {
-            update_mod_codes(&mut ctx.held_mod_codes, code, flags);
-        }
-
-        let mods_ok = all_mods_ok(&target, flags, &ctx.held_mod_codes);
-
-        // Standalone modifier mode (e.g., RightCmd, RightOption, Fn)
-        if target.key_name.is_none() {
-            if event_type == K_CG_EVENT_FLAGS_CHANGED {
-                if !ctx.combo_active && mods_ok {
-                    ctx.combo_active = true;
-                    ctx.down_at = Some(Instant::now());
-                    (ctx.on_down)();
-                } else if ctx.combo_active && !mods_ok {
-                    ctx.combo_active = false;
-                    let held_long = ctx.down_at.map(|t| t.elapsed().as_millis() >= 280).unwrap_or(false);
-                    ctx.down_at = None;
-                    (ctx.on_up)(held_long);
-                }
-            }
-            return event;
-        }
-
-        let Some(target_code) = target.key_name.as_deref().and_then(macos_keycode) else {
-            return event;
-        };
-
-        match event_type {
-            K_CG_EVENT_KEY_DOWN => {
-                let is_repeat =
-                    unsafe { CGEventGetIntegerValueField(event, K_CG_KEYBOARD_EVENT_AUTOREPEAT) } != 0;
-                if !is_repeat && !ctx.combo_active && code == target_code && mods_ok {
-                    ctx.combo_active = true;
-                    ctx.down_at = Some(Instant::now());
-                    (ctx.on_down)();
-                }
-            }
-            K_CG_EVENT_KEY_UP => {
-                if ctx.combo_active && code == target_code {
-                    ctx.combo_active = false;
-                    let held_long = ctx.down_at.map(|t| t.elapsed().as_millis() >= 280).unwrap_or(false);
-                    ctx.down_at = None;
-                    (ctx.on_up)(held_long);
-                }
-            }
-            K_CG_EVENT_FLAGS_CHANGED => {
-                if ctx.combo_active && !mods_ok {
-                    ctx.combo_active = false;
-                    let held_long = ctx.down_at.map(|t| t.elapsed().as_millis() >= 280).unwrap_or(false);
-                    ctx.down_at = None;
-                    (ctx.on_up)(held_long);
-                }
-            }
-            _ => {}
-        }
-
-        event
-    }
-
-    let on_down = Arc::new(on_down);
-    let on_up = Arc::new(on_up);
-    let app_handle = app.clone();
-
-    std::thread::spawn(move || loop {
-        if crate::paste::check_accessibility_permission() {
-            let shortcut_c = Arc::clone(&shortcut);
-            let on_down_c = Arc::clone(&on_down);
-            let on_up_c = Arc::clone(&on_up);
-
-            let _ = app_handle.run_on_main_thread(move || {
-                let ctx = Box::new(TapContext {
-                    shortcut: shortcut_c,
-                    on_down: on_down_c,
-                    on_up: on_up_c,
-                    combo_active: false,
-                    down_at: None,
-                    held_mod_codes: HashSet::new(),
-                });
-                let ctx_ptr = Box::into_raw(ctx) as *mut c_void;
-                let mask = (1u64 << K_CG_EVENT_KEY_DOWN)
-                    | (1u64 << K_CG_EVENT_KEY_UP)
-                    | (1u64 << K_CG_EVENT_FLAGS_CHANGED);
-
-                unsafe {
-                    let tap = CGEventTapCreate(
-                        K_CG_SESSION_EVENT_TAP,
-                        K_CG_HEAD_INSERT_EVENT_TAP,
-                        K_CG_EVENT_TAP_OPTION_LISTEN_ONLY,
-                        mask,
-                        tap_callback,
-                        ctx_ptr,
-                    );
-                    if !tap.is_null() {
-                        let source = CFMachPortCreateRunLoopSource(std::ptr::null(), tap, 0);
-                        let main_rl = CFRunLoopGetMain();
-                        CFRunLoopAddSource(main_rl, source, kCFRunLoopCommonModes);
-                        CGEventTapEnable(tap, true);
-                    } else {
-                        drop(Box::from_raw(ctx_ptr as *mut TapContext));
-                    }
-                }
-            });
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_secs(2));
-    });
-}
-
-#[cfg(not(target_os = "macos"))]
-pub fn spawn_global_hotkey_listener(
-    _app: &tauri::AppHandle,
-    shortcut: Arc<Mutex<ParsedShortcut>>,
-    on_down: impl Fn() + Send + Sync + 'static,
-    on_up: impl Fn(bool) + Send + Sync + 'static,
-) {
-    use rdev::{EventType, Key};
-    use std::collections::HashSet;
-    use std::time::Instant;
-
-    fn rdev_key(name: &str) -> Option<Key> {
-        match name {
-            "space" => Some(Key::Space),
-            "a" => Some(Key::KeyA),
-            "b" => Some(Key::KeyB),
-            "c" => Some(Key::KeyC),
-            "d" => Some(Key::KeyD),
-            "e" => Some(Key::KeyE),
-            "f" => Some(Key::KeyF),
-            "g" => Some(Key::KeyG),
-            "h" => Some(Key::KeyH),
-            "i" => Some(Key::KeyI),
-            "j" => Some(Key::KeyJ),
-            "k" => Some(Key::KeyK),
-            "l" => Some(Key::KeyL),
-            "m" => Some(Key::KeyM),
-            "n" => Some(Key::KeyN),
-            "o" => Some(Key::KeyO),
-            "p" => Some(Key::KeyP),
-            "q" => Some(Key::KeyQ),
-            "r" => Some(Key::KeyR),
-            "s" => Some(Key::KeyS),
-            "t" => Some(Key::KeyT),
-            "u" => Some(Key::KeyU),
-            "v" => Some(Key::KeyV),
-            "w" => Some(Key::KeyW),
-            "x" => Some(Key::KeyX),
-            "y" => Some(Key::KeyY),
-            "z" => Some(Key::KeyZ),
-            "f1" => Some(Key::F1),
-            "f2" => Some(Key::F2),
-            "f3" => Some(Key::F3),
-            "f4" => Some(Key::F4),
-            "f5" => Some(Key::F5),
-            "f6" => Some(Key::F6),
-            "f7" => Some(Key::F7),
-            "f8" => Some(Key::F8),
-            "f9" => Some(Key::F9),
-            "f10" => Some(Key::F10),
-            "f11" => Some(Key::F11),
-            "f12" => Some(Key::F12),
-            _ => None,
-        }
-    }
-
-    fn side_ok(req: &Option<ModifierSide>, pressed: &HashSet<Key>, left: Key, right: Key) -> bool {
-        match req {
-            None => true,
-            Some(ModifierSide::Any) => pressed.contains(&left) || pressed.contains(&right),
-            Some(ModifierSide::Left) => pressed.contains(&left),
-            Some(ModifierSide::Right) => pressed.contains(&right),
-        }
-    }
-
-    fn mods_ok(pressed: &HashSet<Key>, p: &ParsedShortcut) -> bool {
-        side_ok(&p.alt, pressed, Key::Alt, Key::AltGr)
-            && side_ok(&p.ctrl, pressed, Key::ControlLeft, Key::ControlRight)
-            && side_ok(&p.meta, pressed, Key::MetaLeft, Key::MetaRight)
-            && side_ok(&p.shift, pressed, Key::ShiftLeft, Key::ShiftRight)
-    }
-
-    let on_down = Arc::new(on_down);
-    let on_up = Arc::new(on_up);
-
-    std::thread::spawn(move || {
-        let mut pressed: HashSet<Key> = HashSet::new();
-        let mut combo_active = false;
-        let mut down_at: Option<Instant> = None;
-
-        let callback = move |event: rdev::Event| {
-            let Ok(target) = shortcut.lock().map(|g| g.clone()) else {
-                return;
-            };
-            match event.event_type {
-                EventType::KeyPress(k) => {
-                    let newly_pressed = pressed.insert(k);
-                    let trigger_ok = match target.key_name.as_deref().and_then(rdev_key) {
-                        Some(tk) => k == tk,
-                        None => true,
-                    };
-                    if !combo_active && newly_pressed && trigger_ok && mods_ok(&pressed, &target) {
-                        combo_active = true;
-                        down_at = Some(Instant::now());
-                        on_down();
-                    }
-                }
-                EventType::KeyRelease(k) => {
-                    pressed.remove(&k);
-                    let key_released = target
-                        .key_name
-                        .as_deref()
-                        .and_then(rdev_key)
-                        .map(|tk| k == tk)
-                        .unwrap_or(false);
-                    if combo_active && (key_released || !mods_ok(&pressed, &target)) {
-                        combo_active = false;
-                        let held_long = down_at.map(|t| t.elapsed().as_millis() >= 280).unwrap_or(false);
-                        down_at = None;
-                        on_up(held_long);
-                    }
-                }
-                _ => {}
-            }
-        };
-
-        if let Err(err) = rdev::listen(callback) {
-            eprintln!("Global hotkey listener stopped: {err:?}");
-        }
-    });
+    crate::platform::spawn_global_hotkey_listener(app, shortcut_mask, on_down, on_up);
 }
 
 #[cfg(test)]
@@ -650,6 +485,21 @@ mod tests {
     }
 
     #[test]
+    fn positive_parses_windows_linux_aliases() {
+        let alt_space = validate_shortcut("Alt+Space").unwrap();
+        assert_eq!(alt_space.alt, Some(ModifierSide::Any));
+        assert_eq!(alt_space.key_name.as_deref(), Some("space"));
+
+        let rwin = validate_shortcut("RightWin").unwrap();
+        assert_eq!(rwin.meta, Some(ModifierSide::Right));
+        assert_eq!(rwin.key_name, None);
+
+        let rctrl = validate_shortcut("RightCtrl").unwrap();
+        assert_eq!(rctrl.ctrl, Some(ModifierSide::Right));
+        assert_eq!(rctrl.key_name, None);
+    }
+
+    #[test]
     fn negative_rejects_empty_bare_keys_generic_standalone_mod_and_paste_loops() {
         assert!(validate_shortcut("").is_err());
         assert!(validate_shortcut("Space").is_err());
@@ -660,5 +510,30 @@ mod tests {
         assert!(validate_shortcut("Cmd+V").is_err());
         assert!(validate_shortcut("Ctrl+V").is_err());
         assert!(validate_shortcut("Option+UnknownKey99").is_err());
+    }
+
+    #[test]
+    fn positive_and_negative_shortcut_mask_matching() {
+        let rcmd_mask = validate_shortcut("RightCmd").unwrap().to_mask();
+        assert!(rcmd_mask.is_valid());
+        assert_eq!(rcmd_mask.trigger_key(), TriggerKey::None);
+        assert!(rcmd_mask.matches_modifiers(false, false, false, false, false, true, false, false, false));
+        // Negative: LeftCmd must NOT satisfy RightCmd
+        assert!(!rcmd_mask.matches_modifiers(false, false, false, false, true, false, false, false, false));
+
+        let combo_mask = validate_shortcut("Ctrl+Shift+K").unwrap().to_mask();
+        assert_eq!(combo_mask.trigger_key(), TriggerKey::K);
+        assert!(combo_mask.matches_modifiers(false, false, true, false, false, false, false, true, false));
+        // Negative: missing Shift
+        assert!(!combo_mask.matches_modifiers(false, false, true, false, false, false, false, false, false));
+
+        let fn_mask = validate_shortcut("Fn").unwrap().to_mask();
+        assert!(fn_mask.fn_key());
+        assert!(fn_mask.matches_modifiers(false, false, false, false, false, false, false, false, true));
+        assert!(!fn_mask.matches_modifiers(false, false, false, false, false, false, false, false, false));
+
+        // Negative: empty mask never matches
+        assert!(!ShortcutMask::EMPTY.is_valid());
+        assert!(!ShortcutMask::EMPTY.matches_modifiers(true, true, true, true, true, true, true, true, true));
     }
 }
